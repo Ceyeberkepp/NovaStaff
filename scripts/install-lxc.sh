@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 027
+[[ $EUID == 0 ]] || { echo "Run as root"; exit 1; }
+cd "$(dirname "$0")/.."
+source /root/.cargo/env
+cargo build --release
+apt-get update
+apt-get install -y nginx apache2-utils openssl
+ipaddr="$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++)if($i=="src"){print $(i+1);exit}}')"
+[[ "$ipaddr" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Cannot detect IPv4"; exit 1; }
+id novastaff >/dev/null 2>&1 || useradd --system --home /var/lib/novastaff --shell /usr/sbin/nologin novastaff
+install -d -o novastaff -g novastaff -m 0700 /var/lib/novastaff
+install -m 0755 target/release/novastaff /usr/local/bin/novastaff
+if [[ -f novastaff.db && ! -e /var/lib/novastaff/novastaff.db ]]; then
+ echo "Existing prototype database left intact in source directory; migrate separately if needed."
+fi
+install -d -m 0750 /etc/novastaff
+if [[ ! -f /etc/novastaff/users ]]; then
+ htpasswd -cB /etc/novastaff/users admin </dev/tty >/dev/tty
+fi
+chown root:www-data /etc/novastaff /etc/novastaff/users
+chmod 0640 /etc/novastaff/users
+if [[ ! -f /etc/novastaff/tls.key || ! -f /etc/novastaff/tls.crt ]] || ! openssl x509 -in /etc/novastaff/tls.crt -noout -checkip "$ipaddr" >/dev/null 2>&1; then
+ openssl req -x509 -newkey rsa:3072 -sha256 -nodes -days 365 -subj "/CN=$ipaddr" -addext "subjectAltName=IP:$ipaddr" -keyout /etc/novastaff/tls.key -out /etc/novastaff/tls.crt
+fi
+chmod 0600 /etc/novastaff/tls.key
+cat >/etc/systemd/system/novastaff.service <<'UNIT'
+[Unit]
+Description=NovaStaff local prototype
+After=network.target
+[Service]
+User=novastaff
+Group=novastaff
+WorkingDirectory=/var/lib/novastaff
+ExecStart=/usr/local/bin/novastaff
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/novastaff
+UMask=0077
+[Install]
+WantedBy=multi-user.target
+UNIT
+port=443
+if [[ -f /etc/nginx/sites-available/novastaff ]]; then
+ port="$(awk '/listen [0-9]+ ssl;/{print $2;exit}' /etc/nginx/sites-available/novastaff)"
+else
+ while ss -H -ltn "sport = :$port" | grep -q .; do
+  if [[ $port == 443 ]]; then port=8443; else port=$((port+1)); fi
+  [[ $port -lt 8500 ]] || exit 1
+ done
+fi
+[[ "$port" =~ ^[0-9]+$ ]] || exit 1
+cat >/etc/nginx/sites-available/novastaff <<CONF
+server {
+ listen $port ssl;
+ server_name $ipaddr;
+ ssl_certificate /etc/novastaff/tls.crt;
+ ssl_certificate_key /etc/novastaff/tls.key;
+ ssl_protocols TLSv1.2 TLSv1.3;
+ auth_basic "NovaStaff development";
+ auth_basic_user_file /etc/novastaff/users;
+ location / {
+  proxy_pass http://127.0.0.1:8080;
+  proxy_set_header Host \$host;
+  proxy_set_header Authorization "";
+  add_header Cache-Control "no-store" always;
+ }
+}
+CONF
+ln -sfn /etc/nginx/sites-available/novastaff /etc/nginx/sites-enabled/novastaff
+nginx -t
+systemctl daemon-reload
+systemctl enable novastaff nginx
+systemctl restart novastaff
+systemctl is-active --quiet novastaff
+systemctl restart nginx
+curl --fail --silent http://127.0.0.1:8080/ >/dev/null
+echo "NovaStaff test gateway: https://$ipaddr:$port/"
+echo "Username: admin. Use password you configured. Self-signed certificate; verify before trusting."
+echo "Synthetic data only. Gateway authentication is not application RBAC or production security."
