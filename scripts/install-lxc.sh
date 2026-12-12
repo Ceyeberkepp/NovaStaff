@@ -4,6 +4,7 @@ umask 027
 [[ $EUID == 0 ]] || { echo "Run as root"; exit 1; }
 cd "$(dirname "$0")/.."
 source /root/.cargo/env
+cargo test
 cargo build --release
 apt-get update
 apt-get install -y nginx apache2-utils openssl
@@ -33,6 +34,7 @@ After=network.target
 User=novastaff
 Group=novastaff
 WorkingDirectory=/var/lib/novastaff
+LoadCredential=admin:/etc/novastaff/users
 ExecStart=/usr/local/bin/novastaff
 Restart=on-failure
 NoNewPrivileges=true
@@ -61,11 +63,10 @@ server {
  ssl_certificate /etc/novastaff/tls.crt;
  ssl_certificate_key /etc/novastaff/tls.key;
  ssl_protocols TLSv1.2 TLSv1.3;
- auth_basic "NovaStaff development";
- auth_basic_user_file /etc/novastaff/users;
+ auth_basic off;
  location / {
   proxy_pass http://127.0.0.1:8080;
-  proxy_set_header Host \$host;
+  proxy_set_header Host \$http_host;
   proxy_set_header Authorization "";
   add_header Cache-Control "no-store" always;
  }
@@ -77,8 +78,9 @@ systemctl daemon-reload
 systemctl enable novastaff nginx
 systemctl restart novastaff
 systemctl is-active --quiet novastaff
+curl --fail --silent http://127.0.0.1:8080/login | grep -q "Welcome back"
+[[ "$(curl --silent -o /dev/null -w "%{http_code}" http://127.0.0.1:8080/)" == 303 ]]
 systemctl restart nginx
-curl --fail --silent http://127.0.0.1:8080/ >/dev/null
 echo "NovaStaff test gateway: https://$ipaddr:$port/"
 echo "Username: admin. Use password you configured. Self-signed certificate; verify before trusting."
-echo "Synthetic data only. Gateway authentication is not application RBAC or production security."
+echo "Synthetic data only. Native single-admin authentication is enabled; full RBAC and production security are still pending."
