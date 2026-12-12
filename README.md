@@ -1,4 +1,8 @@
+<p align="center"><img src="assets/brand/icon.svg" width="96" alt="NovaStaff logo"></p>
+
 # NovaStaff
+
+**Recruitment & Workforce Management Platform**
 Integrated staffing operations for broker/MSP and direct-client recruitment, W-2, properly classified 1099, C2C and direct hire. Georgia headquarters; TN, AL and FL assignments subject to verified compliance.
 
 ## Development only
