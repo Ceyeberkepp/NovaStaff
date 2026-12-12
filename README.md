@@ -1,4 +1,9 @@
-<p align="center"><img src="assets/brand/icon.svg" width="96" alt="NovaStaff logo"></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/logo-dark.svg">
+    <img src="assets/brand/logo-light.svg" width="560" alt="NovaStaff">
+  </picture>
+</p>
 
 # NovaStaff
 
