@@ -42,7 +42,7 @@ pub async fn home(State(db):State<Db>,Extension(actor):Extension<Principal>)->Re
  h.push_str(&format!("<tr><td>{}</td><td>#{p}</td><td>{}</td><td>{m}</td><td>{}</td><td>",escape(&job),escape(&d),escape(&status)));
  if decision.is_empty()&&status=="Submitted"{h.push_str(&format!("<form method='post' action='/company-portal/time-review'><input type='hidden' name='id' value='{t}'><select name='decision'><option>Confirmed</option><option>Disputed</option></select><input name='note' maxlength='1000' required placeholder='Review note'><button>Record</button></form>"));}else{h.push_str(&escape(if decision.is_empty(){"Not reviewed"}else{&decision}));}
  h.push_str("</td></tr>");}
- h.push_str("</table></section>");billing(&c,id,&mut h)?;pipeline(&c,id,&mut h)?;
+ h.push_str("</table></section>");billing(&c,id,&mut h)?;pipeline(&c,id,&mut h)?;crate::interviews::company_view(&c,id,&mut h)?;
  h.push_str("</body></html>");Ok(Html(h))
 }
 #[derive(Deserialize)]pub struct Request{title:String,state:String,model:String,description:String,openings:i64}
