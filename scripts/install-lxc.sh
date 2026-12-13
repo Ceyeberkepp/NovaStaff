@@ -32,6 +32,11 @@ if [[ ! -f /etc/novastaff/tls.key || ! -f /etc/novastaff/tls.crt ]] || ! openssl
  openssl req -x509 -newkey rsa:3072 -sha256 -nodes -days 365 -subj "/CN=$ipaddr" -addext "subjectAltName=IP:$ipaddr" -keyout /etc/novastaff/tls.key -out /etc/novastaff/tls.crt
 fi
 chmod 0600 /etc/novastaff/tls.key
+if [[ ! -e /etc/novastaff/smtp.conf ]]; then
+ (umask 077; set -o noclobber; printf '%s\n' 'ENABLED=no' 'HOST=' 'PORT=465' 'FROM=' 'USERNAME=' 'PASSWORD=' > /etc/novastaff/smtp.conf)
+fi
+chown root:root /etc/novastaff/smtp.conf
+chmod 0600 /etc/novastaff/smtp.conf
 cat >/etc/systemd/system/novastaff.service <<'UNIT'
 [Unit]
 Description=NovaStaff local prototype
@@ -42,6 +47,7 @@ Group=novastaff
 WorkingDirectory=/var/lib/novastaff
 LoadCredential=admin:/etc/novastaff/users
 LoadCredential=mfa-key:/etc/novastaff/mfa.key
+LoadCredential=smtp:/etc/novastaff/smtp.conf
 ExecStart=/usr/local/bin/novastaff
 Restart=on-failure
 NoNewPrivileges=true
