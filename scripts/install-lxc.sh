@@ -22,6 +22,12 @@ if [[ ! -f /etc/novastaff/users ]]; then
 fi
 chown root:www-data /etc/novastaff /etc/novastaff/users
 chmod 0640 /etc/novastaff/users
+if [[ ! -e /etc/novastaff/mfa.key ]]; then
+ (umask 077; set -o noclobber; openssl rand 32 > /etc/novastaff/mfa.key)
+fi
+chown root:root /etc/novastaff/mfa.key
+chmod 0600 /etc/novastaff/mfa.key
+[[ $(stat -c %s /etc/novastaff/mfa.key) == 32 ]] || { echo "Invalid MFA key; restore the original key"; exit 1; }
 if [[ ! -f /etc/novastaff/tls.key || ! -f /etc/novastaff/tls.crt ]] || ! openssl x509 -in /etc/novastaff/tls.crt -noout -checkip "$ipaddr" >/dev/null 2>&1; then
  openssl req -x509 -newkey rsa:3072 -sha256 -nodes -days 365 -subj "/CN=$ipaddr" -addext "subjectAltName=IP:$ipaddr" -keyout /etc/novastaff/tls.key -out /etc/novastaff/tls.crt
 fi
@@ -35,6 +41,7 @@ User=novastaff
 Group=novastaff
 WorkingDirectory=/var/lib/novastaff
 LoadCredential=admin:/etc/novastaff/users
+LoadCredential=mfa-key:/etc/novastaff/mfa.key
 ExecStart=/usr/local/bin/novastaff
 Restart=on-failure
 NoNewPrivileges=true
