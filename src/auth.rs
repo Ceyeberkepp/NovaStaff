@@ -28,7 +28,7 @@ fn same_origin(h:&HeaderMap)->bool{
 }
 fn page(error:&str)->Response{Html(include_str!("login.html").replace("{{ERROR}}",error)).into_response()}
 fn finish(mut r:Response)->Response{r.headers_mut().insert(header::CACHE_CONTROL,header::HeaderValue::from_static("no-store"));r.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS,header::HeaderValue::from_static("nosniff"));r.headers_mut().insert(header::X_FRAME_OPTIONS,header::HeaderValue::from_static("DENY"));r}
-pub async fn guard(State(a):State<Auth>,req:Request,next:Next)->Response{
+pub async fn guard(State(a):State<Auth>,mut req:Request,next:Next)->Response{
  let path=req.uri().path();let method=req.method();
  if method==Method::POST&&!same_origin(req.headers()){return finish(StatusCode::FORBIDDEN.into_response())}
  let public=matches!(path,"/login"|"/assets/brand/icon.svg"|"/assets/brand/logo-light.svg"|"/assets/brand/logo-dark.svg"|"/favicon.ico");
@@ -38,6 +38,12 @@ pub async fn guard(State(a):State<Auth>,req:Request,next:Next)->Response{
  if !public&&authorized&&path!="/mfa"&&path!="/logout"{
   let must=session.as_ref().map(|s|s.username!="admin"&&a.db.lock().map(|c|c.query_row("SELECT EXISTS(SELECT 1 FROM mfa_reenroll WHERE username=?1)",[&s.username],|r|r.get::<_,bool>(0)).unwrap_or(true)).unwrap_or(true)).unwrap_or(false);
   if must{return finish(if method==Method::GET||method==Method::HEAD{Redirect::to("/mfa").into_response()}else{StatusCode::FORBIDDEN.into_response()})}
+ }
+ if !public&&authorized{
+  if let Some(ref actor)=session{
+   let portal=if actor.username=="admin"{false}else{match a.db.lock().ok().and_then(|c|c.query_row("SELECT EXISTS(SELECT 1 FROM portal_accounts WHERE username=?1)",[&actor.username],|r|r.get::<_,bool>(0)).ok()){Some(v)=>v,None=>return finish(StatusCode::SERVICE_UNAVAILABLE.into_response())}};
+   if portal{if path=="/"{return finish(Redirect::to("/portal").into_response())}if !matches!(path,"/portal"|"/portal/profile"|"/logout"|"/password"|"/mfa"){return finish(StatusCode::FORBIDDEN.into_response())}req.extensions_mut().insert(crate::portal::Principal(actor.username.clone()));return finish(next.run(req).await)}
+  }
  }
  if !public&&authorized&&path!="/logout"&&path!="/password"&&path!="/mfa"&&role.as_deref()!=Some("Administrator"){
   let allowed=match role.as_deref(){Some("Recruiter")=>matches!(path,"/staff/recruitment"|"/companies"|"/jobs"|"/candidates"|"/submissions"|"/stage"|"/companyprofiles"|"/candidateprofiles"|"/jobdetails"),Some("Finance")=>matches!(path,"/staff/finance"|"/invoicedrafts"|"/issueinvoice"|"/invoicepayment"|"/invoice-print"|"/expenses"|"/laborcost"),_=>false};
