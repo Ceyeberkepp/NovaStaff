@@ -42,7 +42,7 @@ pub async fn guard(State(a):State<Auth>,mut req:Request,next:Next)->Response{
  if !public&&authorized{
   if let Some(ref actor)=session{
    let portal=if actor.username=="admin"{false}else{match a.db.lock().ok().and_then(|c|c.query_row("SELECT EXISTS(SELECT 1 FROM portal_accounts WHERE username=?1)",[&actor.username],|r|r.get::<_,bool>(0)).ok()){Some(v)=>v,None=>return finish(StatusCode::SERVICE_UNAVAILABLE.into_response())}};
-   if portal{if path=="/"{return finish(Redirect::to("/portal").into_response())}if !matches!(path,"/portal"|"/portal/profile"|"/logout"|"/password"|"/mfa"){return finish(StatusCode::FORBIDDEN.into_response())}req.extensions_mut().insert(crate::portal::Principal(actor.username.clone()));return finish(next.run(req).await)}
+   if portal{if path=="/"{return finish(Redirect::to("/portal").into_response())}if !matches!(path,"/portal"|"/portal/profile"|"/portal/apply"|"/portal/time"|"/logout"|"/password"|"/mfa"){return finish(StatusCode::FORBIDDEN.into_response())}req.extensions_mut().insert(crate::portal::Principal(actor.username.clone()));return finish(next.run(req).await)}
   }
  }
  if !public&&authorized&&path!="/logout"&&path!="/password"&&path!="/mfa"&&role.as_deref()!=Some("Administrator"){
