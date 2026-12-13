@@ -3,15 +3,15 @@ use rand::{RngCore,rngs::OsRng};
 use std::{collections::HashMap,sync::{Arc,Mutex},time::{Instant,Duration}};
 use serde::Deserialize;
 #[derive(Clone)]
-pub struct Auth{hash:Arc<String>,sessions:Arc<Mutex<HashMap<String,Session>>>,attempts:Arc<Mutex<Vec<Instant>>>,db:crate::Db}
-#[derive(Clone)]struct Session{username:String,until:Instant,credential_version:String}
+pub struct Auth{hash:Arc<String>,sessions:Arc<Mutex<HashMap<String,Session>>>,attempts:Arc<Mutex<Vec<Instant>>>,db:crate::Db,enrollment:Arc<Mutex<HashMap<String,([u8;20],Instant)>>>}
+#[derive(Clone)]struct Session{username:String,until:Instant,credential_version:String,mfa_enabled:bool}
 
 impl Auth {
  pub fn load(db:crate::Db)->Result<Self,Box<dyn std::error::Error>>{
  let dir=std::env::var("CREDENTIALS_DIRECTORY")?;
  let raw=std::fs::read_to_string(std::path::Path::new(&dir).join("admin"))?;
  let hash=raw.lines().find_map(|l|l.strip_prefix("admin:")).filter(|h|h.starts_with("$2")).ok_or("Missing admin bcrypt credential")?.to_string();
- Ok(Self{hash:Arc::new(hash),sessions:Arc::new(Mutex::new(HashMap::new())),attempts:Arc::new(Mutex::new(Vec::new())),db})
+ Ok(Self{hash:Arc::new(hash),sessions:Arc::new(Mutex::new(HashMap::new())),attempts:Arc::new(Mutex::new(Vec::new())),db,enrollment:Arc::new(Mutex::new(HashMap::new()))})
  }
 }
 const COOKIE:&str="__Host-novastaff";
@@ -33,9 +33,9 @@ pub async fn guard(State(a):State<Auth>,req:Request,next:Next)->Response{
  if method==Method::POST&&!same_origin(req.headers()){return finish(StatusCode::FORBIDDEN.into_response())}
  let public=matches!(path,"/login"|"/assets/brand/icon.svg"|"/assets/brand/logo-light.svg"|"/assets/brand/logo-dark.svg"|"/favicon.ico");
  let session=token(req.headers()).and_then(|t|{let mut sessions=a.sessions.lock().unwrap();sessions.retain(|_,s|s.until>Instant::now());sessions.get(&t).cloned()});
- let role=session.as_ref().and_then(|s|if s.username=="admin"{Some("Administrator".to_string())}else{a.db.lock().ok()?.query_row("SELECT role FROM staff_users WHERE username=?1 AND enabled=1 AND password_hash=?2",rusqlite::params![s.username,s.credential_version],|r|r.get::<_,String>(0)).ok()});
+ let role=session.as_ref().and_then(|s|if s.username=="admin"{Some("Administrator".to_string())}else{a.db.lock().ok()?.query_row("SELECT role FROM staff_users WHERE username=?1 AND enabled=1 AND password_hash=?2 AND (EXISTS(SELECT 1 FROM staff_mfa WHERE username=?1))=?3",rusqlite::params![s.username,s.credential_version,s.mfa_enabled],|r|r.get::<_,String>(0)).ok()});
  let authorized=role.is_some();
- if !public&&authorized&&path!="/logout"&&path!="/password"&&role.as_deref()!=Some("Administrator"){
+ if !public&&authorized&&path!="/logout"&&path!="/password"&&path!="/mfa"&&role.as_deref()!=Some("Administrator"){
   let allowed=match role.as_deref(){Some("Recruiter")=>matches!(path,"/staff/recruitment"|"/companies"|"/jobs"|"/candidates"|"/submissions"|"/stage"|"/companyprofiles"|"/candidateprofiles"|"/jobdetails"),Some("Finance")=>matches!(path,"/staff/finance"|"/invoicedrafts"|"/issueinvoice"|"/invoicepayment"|"/invoice-print"|"/expenses"|"/laborcost"),_=>false};
   if path=="/"{return finish(Redirect::to(if role.as_deref()==Some("Recruiter"){"/staff/recruitment"}else{"/staff/finance"}).into_response())}
   if !allowed{return finish(StatusCode::FORBIDDEN.into_response())}
@@ -44,7 +44,7 @@ pub async fn guard(State(a):State<Auth>,req:Request,next:Next)->Response{
  finish(next.run(req).await)
 }
 pub async fn login_page()->Response{page("")}
-#[derive(Deserialize)]pub struct Login{username:String,password:String}
+#[derive(Deserialize)]pub struct Login{username:String,password:String,#[serde(default)] code:String}
 pub async fn login(State(a):State<Auth>,headers:HeaderMap,Form(f):Form<Login>)->Response{
  {let mut attempts=a.attempts.lock().unwrap();let now=Instant::now();attempts.retain(|t|now.duration_since(*t)<Duration::from_secs(60));if attempts.len()>=10{return (StatusCode::TOO_MANY_REQUESTS,"Too many sign-in attempts. Try again in one minute.").into_response()}attempts.push(now);}
  if f.password.len()>72||f.username.len()>128{return page("Invalid username or password.")}
@@ -54,9 +54,10 @@ pub async fn login(State(a):State<Auth>,headers:HeaderMap,Form(f):Form<Login>)->
  let credential_version=hash.clone();
  let ok=tokio::task::spawn_blocking(move||bcrypt::verify(f.password,&hash).unwrap_or(false)&&exists).await.unwrap_or(false);
  if !ok{return page("Invalid username or password.")}
+ let mfa_enabled=if username=="admin"{false}else{let c=match a.db.lock(){Ok(c)=>c,Err(_)=>return StatusCode::SERVICE_UNAVAILABLE.into_response()};let enabled=c.query_row("SELECT EXISTS(SELECT 1 FROM staff_mfa WHERE username=?1)",[&username],|r|r.get::<_,bool>(0));match enabled{Ok(true)=>{if !crate::mfa::consume(&c,&username,&f.code).unwrap_or(false){return page("Invalid credentials or authenticator code.")}true},Ok(false)=>false,Err(_)=>return StatusCode::SERVICE_UNAVAILABLE.into_response()}};
  let mut bytes=[0u8;32];if OsRng.try_fill_bytes(&mut bytes).is_err(){return StatusCode::SERVICE_UNAVAILABLE.into_response()}
  let t=bytes.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
- {let mut sessions=a.sessions.lock().unwrap();sessions.retain(|_,s|s.until>Instant::now());if let Some(old)=token(&headers){sessions.remove(&old);}if sessions.len()>=1024{return StatusCode::SERVICE_UNAVAILABLE.into_response()}sessions.insert(t.clone(),Session{username,until:Instant::now()+TTL,credential_version});}
+ {let mut sessions=a.sessions.lock().unwrap();sessions.retain(|_,s|s.until>Instant::now());if let Some(old)=token(&headers){sessions.remove(&old);}if sessions.len()>=1024{return StatusCode::SERVICE_UNAVAILABLE.into_response()}sessions.insert(t.clone(),Session{username,until:Instant::now()+TTL,credential_version,mfa_enabled});}
  let mut r=Redirect::to("/").into_response();r.headers_mut().insert(header::SET_COOKIE,format!("{COOKIE}={t}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=28800").parse().unwrap());r
 }
 pub async fn logout(State(a):State<Auth>,headers:HeaderMap)->Response{
@@ -75,6 +76,32 @@ pub async fn change_password(State(a):State<Auth>,headers:HeaderMap,Form(f):Form
  let result=tokio::task::spawn_blocking(move||{if !bcrypt::verify(f.current,&old).unwrap_or(false){return None}bcrypt::hash(f.new_password,12).ok()}).await.ok().flatten();
  let Some(hash)=result else{return (StatusCode::BAD_REQUEST,"Password change failed").into_response()};
  let updated=a.db.lock().ok().and_then(|c|c.execute("UPDATE staff_users SET password_hash=?1 WHERE username=?2 AND enabled=1 AND password_hash=?3",rusqlite::params![hash,s.username,s.credential_version]).ok()).unwrap_or(0);
+ if updated!=1{return StatusCode::FORBIDDEN.into_response()}
+ a.sessions.lock().unwrap().retain(|_,session|session.username!=s.username);
+ logout(State(a),headers).await
+}
+pub async fn mfa_page(State(a):State<Auth>,headers:HeaderMap)->Response{
+ let session=token(&headers).and_then(|t|a.sessions.lock().ok()?.get(&t).cloned());
+ let Some(s)=session else{return StatusCode::UNAUTHORIZED.into_response()};
+ if s.username=="admin"{return Html("<p>Server administrator MFA is not yet available. Use a named staff administrator account.</p><a href='/'>Return</a>").into_response()}
+ if s.mfa_enabled{return Html("<p>Authenticator MFA is enabled.</p><a href='/'>Return</a>").into_response()}
+ let Some(key)=crate::mfa::secret() else{return StatusCode::SERVICE_UNAVAILABLE.into_response()};
+ let encoded=crate::mfa::base32(&key);
+ // Hold an enrollment key only in the current in-memory session.
+ if let Some(t)=token(&headers){let mut pending=a.enrollment.lock().unwrap();pending.retain(|_,(_,until)|*until>Instant::now());if pending.len()>=1024{return StatusCode::SERVICE_UNAVAILABLE.into_response()}pending.insert(t,(key,Instant::now()+Duration::from_secs(300)));}
+ Html(format!(r#"<!doctype html><html><head><meta charset="utf-8"><title>Authenticator setup</title></head><body><h1>Authenticator setup</h1><p>In your authenticator app, add a time-based account named NovaStaff using this key: <strong>{encoded}</strong>. Use six digits and a 30-second interval. This key expires in five minutes if not confirmed.</p><form method="post" action="/mfa"><label>Current password <input type="password" name="password" required maxlength="72"></label><label>Authenticator code <input name="code" inputmode="numeric" maxlength="6" required></label><button>Enable MFA and sign out</button></form><a href="/">Cancel</a></body></html>"#)).into_response()
+}
+#[derive(Deserialize)]pub struct MfaEnroll{password:String,code:String}
+pub async fn mfa_enable(State(a):State<Auth>,headers:HeaderMap,Form(f):Form<MfaEnroll>)->Response{
+ if f.password.len()>72{return StatusCode::BAD_REQUEST.into_response()}
+ let Some(t)=token(&headers) else{return StatusCode::UNAUTHORIZED.into_response()};
+ let Some(s)=a.sessions.lock().ok().and_then(|v|v.get(&t).cloned()) else{return StatusCode::UNAUTHORIZED.into_response()};
+ if s.username=="admin"||s.mfa_enabled{return StatusCode::FORBIDDEN.into_response()}
+ let Some((key,until))=a.enrollment.lock().ok().and_then(|mut v|v.remove(&t)) else{return (StatusCode::BAD_REQUEST,"Start enrollment again").into_response()};
+ if until<=Instant::now(){return (StatusCode::BAD_REQUEST,"Enrollment expired").into_response()}
+ let old=s.credential_version.clone();let ok=tokio::task::spawn_blocking(move||bcrypt::verify(f.password,&old).unwrap_or(false)).await.unwrap_or(false);
+ let Some(step)=crate::mfa::verify(&key,&f.code,-1).filter(|_|ok) else{return (StatusCode::BAD_REQUEST,"Enrollment verification failed; start again").into_response()};
+ let updated=a.db.lock().ok().and_then(|c|c.execute("INSERT INTO staff_mfa(username,secret,last_step) SELECT username,?1,?2 FROM staff_users WHERE username=?3 AND enabled=1 AND password_hash=?4",rusqlite::params![key.as_slice(),step,s.username,s.credential_version]).ok()).unwrap_or(0);
  if updated!=1{return StatusCode::FORBIDDEN.into_response()}
  a.sessions.lock().unwrap().retain(|_,session|session.username!=s.username);
  logout(State(a),headers).await
