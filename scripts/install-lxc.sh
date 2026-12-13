@@ -64,6 +64,7 @@ server {
  ssl_certificate_key /etc/novastaff/tls.key;
  ssl_protocols TLSv1.2 TLSv1.3;
  auth_basic off;
+ client_max_body_size 6m;
  location / {
   proxy_pass http://127.0.0.1:8080;
   proxy_set_header Host \$http_host;
