@@ -33,7 +33,7 @@ pub fn company_view(c:&Connection,id:i64,h:&mut String)->Result<(),Err>{
 fn time_valid(s:&str)->bool{let b=s.as_bytes();b.len()==5&&b[2]==b':'&&[0,1,3,4].into_iter().all(|i|b[i].is_ascii_digit())&&s[..2].parse::<u8>().map(|x|x<24).unwrap_or(false)&&s[3..].parse::<u8>().map(|x|x<60).unwrap_or(false)}
 #[derive(Deserialize)]pub struct Request{submission_id:i64,date:String,time:String,zone:String,mode:String}
 pub async fn request(State(db):State<Db>,Extension(actor):Extension<Principal>,Form(f):Form<Request>)->Result<Redirect,Err>{
- if !crate::valid_date(&f.date)||!time_valid(&f.time)||!matches!(f.zone.as_str(),"America/New_York"|"America/Chicago"|"UTC")||!matches!(f.mode.as_str(),"Video"|"Phone"|"On-site"){return Err(bad())}
+ if !crate::valid_date(&f.date)||!time_valid(&f.time)||utc_start(&f.date,&f.time,&f.zone).map(|v|v<=chrono::Utc::now()).unwrap_or(true)||!matches!(f.zone.as_str(),"America/New_York"|"America/Chicago"|"UTC")||!matches!(f.mode.as_str(),"Video"|"Phone"|"On-site"){return Err(bad())}
  let c=db.lock().map_err(|_|bad())?;
  if c.execute("INSERT INTO interview_requests(submission_id,requested_by,proposed_date,proposed_time,zone,mode) SELECT s.id,?2,?3,?4,?5,?6 FROM submissions s JOIN jobs j ON j.id=s.job_id JOIN candidate_releases r ON r.submission_id=s.id JOIN company_portal_accounts a ON a.company_id=j.company_id JOIN staff_users u ON u.username=a.username WHERE s.id=?1 AND a.username=?2 AND u.enabled=1 AND r.enabled=1 AND s.stage IN ('Submitted','Interview') AND ?3>=date('now','-1 day')",params![f.submission_id,actor.0,f.date,f.time,f.zone,f.mode]).map_err(|_|bad())?!=1{return Err((StatusCode::BAD_REQUEST,"Interview request unavailable".into()))}
  Ok(Redirect::to("/company-portal"))
@@ -49,8 +49,25 @@ pub async fn review(State(db):State<Db>,Form(f):Form<Review>)->Result<Redirect,E
 
 pub fn candidate_view(c:&Connection,id:i64,h:&mut String)->Result<(),Err>{
  h.push_str("<section><h2>My interviews</h2><p>Confirmed times are coordinated by NovaStaff. Contact your recruiter for meeting details.</p><table><tr><th>Job</th><th>Date</th><th>Local time</th><th>Time zone</th><th>Mode</th><th>Status</th></tr>");
- let mut q=c.prepare("SELECT j.title,i.proposed_date,i.proposed_time,i.zone,i.mode,i.status FROM interview_requests i JOIN submissions s ON s.id=i.submission_id JOIN jobs j ON j.id=s.job_id WHERE s.candidate_id=?1 AND i.status IN ('Confirmed','Cancelled') ORDER BY i.proposed_date DESC,i.proposed_time DESC").map_err(err)?;
- let rows=q.query_map(params![id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?))).map_err(err)?;
- for row in rows{let(j,d,t,z,m,s)=row.map_err(err)?;h.push_str(&format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",escape(&j),escape(&d),escape(&t),escape(&z),escape(&m),escape(&s)));}
+ let mut q=c.prepare("SELECT i.id,j.title,i.proposed_date,i.proposed_time,i.zone,i.mode,i.status FROM interview_requests i JOIN submissions s ON s.id=i.submission_id JOIN jobs j ON j.id=s.job_id WHERE s.candidate_id=?1 AND i.status IN ('Confirmed','Cancelled') ORDER BY i.proposed_date DESC,i.proposed_time DESC").map_err(err)?;
+ let rows=q.query_map(params![id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?))).map_err(err)?;
+ for row in rows{let(i,j,d,t,z,m,s)=row.map_err(err)?;let link=if s=="Confirmed"{format!("<a href='/portal/calendar?id={i}'>Add to calendar</a>")}else{String::new()};h.push_str(&format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{} {link}</td></tr>",escape(&j),escape(&d),escape(&t),escape(&z),escape(&m),escape(&s)));}
  h.push_str("</table></section>");Ok(())
+}
+
+fn utc_start(date:&str,time:&str,zone:&str)->Option<chrono::DateTime<chrono::Utc>>{
+ use chrono::TimeZone;
+ let local=chrono::NaiveDateTime::parse_from_str(&format!("{date} {time}"),"%Y-%m-%d %H:%M").ok()?;
+ let tz:chrono_tz::Tz=zone.parse().ok()?;
+ Some(tz.from_local_datetime(&local).single()?.with_timezone(&chrono::Utc))
+}
+#[derive(Deserialize)]pub struct CalendarQuery{id:i64}
+pub async fn calendar(State(db):State<Db>,Extension(actor):Extension<Principal>,axum::extract::Query(f):axum::extract::Query<CalendarQuery>)->Result<impl axum::response::IntoResponse,Err>{
+ let c=db.lock().map_err(|_|bad())?;
+ let (d,t,z,m):(String,String,String,String)=c.query_row("SELECT i.proposed_date,i.proposed_time,i.zone,i.mode FROM interview_requests i JOIN submissions s ON s.id=i.submission_id JOIN portal_accounts p ON p.candidate_id=s.candidate_id JOIN staff_users u ON u.username=p.username WHERE i.id=?1 AND p.username=?2 AND u.enabled=1 AND i.status='Confirmed'",params![f.id,actor.0],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(|e|match e{rusqlite::Error::QueryReturnedNoRows=>(StatusCode::NOT_FOUND,"Calendar event not found".into()),other=>err(other)})?;
+ let start=utc_start(&d,&t,&z).ok_or_else(bad)?;
+ let stamp=chrono::Utc::now().format("%Y%m%dT%H%M%SZ");let start=start.format("%Y%m%dT%H%M%SZ");
+ let mode=match m.as_str(){"Video"=>"Video","Phone"=>"Phone","On-site"=>"On-site",_=>return Err(bad())};
+ let body=format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//NovaStaff//Interviews//EN\r\nCALSCALE:GREGORIAN\r\nBEGIN:VEVENT\r\nUID:interview-{}@novastaff.local\r\nDTSTAMP:{stamp}\r\nDTSTART:{start}\r\nSUMMARY:NovaStaff interview\r\nDESCRIPTION:{mode} interview. Contact recruiter for details.\r\nSTATUS:CONFIRMED\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",f.id);
+ Ok(([(axum::http::header::CONTENT_TYPE,"text/calendar; charset=utf-8"),(axum::http::header::CONTENT_DISPOSITION,"attachment; filename=novastaff-interview.ics")],body))
 }
