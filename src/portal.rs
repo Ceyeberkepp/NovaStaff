@@ -51,6 +51,7 @@ pub async fn home(State(db):State<Db>,Extension(actor):Extension<Principal>)->Re
  for row in list{let(d,m,s)=row.map_err(err)?;h.push_str(&format!("<tr><td>{}</td><td>{m}</td><td>{}</td></tr>",escape(&d),escape(&s)));}h.push_str("</table></section>");
  }
  crate::interviews::candidate_view(&c,id,&mut h)?;
+ crate::notifications::render(&c,&actor.0,&mut h)?;
  h.push_str("</body></html>");Ok(Html(h))
 }
 #[derive(Deserialize)]pub struct Profile{skills:String}
