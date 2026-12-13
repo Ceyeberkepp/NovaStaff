@@ -42,7 +42,8 @@ pub async fn home(State(db):State<Db>,Extension(actor):Extension<Principal>)->Re
  h.push_str(&format!("<tr><td>{}</td><td>#{p}</td><td>{}</td><td>{m}</td><td>{}</td><td>",escape(&job),escape(&d),escape(&status)));
  if decision.is_empty()&&status=="Submitted"{h.push_str(&format!("<form method='post' action='/company-portal/time-review'><input type='hidden' name='id' value='{t}'><select name='decision'><option>Confirmed</option><option>Disputed</option></select><input name='note' maxlength='1000' required placeholder='Review note'><button>Record</button></form>"));}else{h.push_str(&escape(if decision.is_empty(){"Not reviewed"}else{&decision}));}
  h.push_str("</td></tr>");}
- h.push_str("</table></section></body></html>");Ok(Html(h))
+ h.push_str("</table></section>");billing(&c,id,&mut h)?;pipeline(&c,id,&mut h)?;
+ h.push_str("</body></html>");Ok(Html(h))
 }
 #[derive(Deserialize)]pub struct Request{title:String,state:String,model:String,description:String,openings:i64}
 pub async fn request(State(db):State<Db>,Extension(actor):Extension<Principal>,Form(f):Form<Request>)->Result<Redirect,Err>{
@@ -74,3 +75,29 @@ pub async fn time_review(State(db):State<Db>,Extension(actor):Extension<Principa
  if c.execute("INSERT INTO company_time_reviews(timesheet_id,reviewer,decision,note) SELECT t.id,?2,?3,?4 FROM timesheets t JOIN placements p ON p.id=t.placement_id JOIN submissions s ON s.id=p.submission_id JOIN jobs j ON j.id=s.job_id WHERE t.id=?1 AND j.company_id=?5 AND t.status='Submitted'",params![f.id,actor.0,f.decision,f.note.trim(),company_id]).map_err(|_|bad())?!=1{return Err(bad())}
  Ok(Redirect::to("/company-portal"))
 }
+
+fn money(cents:i64)->String{format!("{}{}.{:02}", '$', cents/100,cents%100)}
+fn billing(c:&Connection,id:i64,h:&mut String)->Result<(),Err>{
+ let mut q=c.prepare("SELECT i.reference,i.issued_date,i.due_date,i.amount_cents,COALESCE((SELECT SUM(amount_cents) FROM invoice_payments WHERE invoice_id=i.id),0),i.due_date<date('now') FROM issued_invoices i JOIN invoice_drafts d ON d.id=i.draft_id JOIN timesheets t ON t.id=d.timesheet_id JOIN placements p ON p.id=t.placement_id JOIN submissions s ON s.id=p.submission_id JOIN jobs j ON j.id=s.job_id WHERE j.company_id=?1 ORDER BY i.issued_date DESC,i.id DESC").map_err(err)?;
+ let list=q.query_map(params![id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,bool>(5)?))).map_err(err)?;
+ h.push_str("<section><h2>Invoices and balances</h2><p>Read-only issued invoices and recorded receipts in USD. No online payment processing.</p><table><tr><th>Reference</th><th>Issued</th><th>Due</th><th>Amount</th><th>Paid</th><th>Balance</th><th>Status</th></tr>");
+ let(mut total,mut paid)=(0i64,0i64);
+ for row in list{let(reference,issued,due,amount,received,late)=row.map_err(err)?;
+ total=total.checked_add(amount).ok_or_else(bad)?;paid=paid.checked_add(received).ok_or_else(bad)?;
+ let balance=amount-received;let status=if balance==0{"Paid"}else if late{"Overdue"}else if received>0{"Partially paid"}else{"Open"};
+ h.push_str(&format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{status}</td></tr>",escape(&reference),escape(&issued),escape(&due),money(amount),money(received),money(balance)));}
+ h.push_str(&format!("</table><p><strong>Total issued: {} · Received: {} · Outstanding: {}</strong></p></section>",money(total),money(paid),money(total-paid)));
+ h.push_str("<section><h2>Payment history</h2><table><tr><th>Invoice</th><th>Received date</th><th>Amount</th></tr>");
+ let mut q=c.prepare("SELECT i.reference,v.received_date,v.amount_cents FROM invoice_payments v JOIN issued_invoices i ON i.id=v.invoice_id JOIN invoice_drafts d ON d.id=i.draft_id JOIN timesheets t ON t.id=d.timesheet_id JOIN placements p ON p.id=t.placement_id JOIN submissions s ON s.id=p.submission_id JOIN jobs j ON j.id=s.job_id WHERE j.company_id=?1 ORDER BY v.received_date DESC,v.id DESC").map_err(err)?;
+ let list=q.query_map(params![id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?))).map_err(err)?;
+ for row in list{let(reference,date,amount)=row.map_err(err)?;h.push_str(&format!("<tr><td>{}</td><td>{}</td><td>{}</td></tr>",escape(&reference),escape(&date),money(amount)));}
+ h.push_str("</table></section>");Ok(())
+}
+fn pipeline(c:&Connection,id:i64,h:&mut String)->Result<(),Err>{
+ h.push_str("<section><h2>Recruitment pipeline</h2><p>Company job-level application counts. Candidate identities, contact details and internal notes are not disclosed.</p><table><tr><th>Job</th><th>Submitted</th><th>Interview</th><th>Selected</th><th>Rejected</th></tr>");
+ let mut q=c.prepare("SELECT j.title,COUNT(CASE WHEN s.stage='Submitted' THEN 1 END),COUNT(CASE WHEN s.stage='Interview' THEN 1 END),COUNT(CASE WHEN s.stage='Selected' THEN 1 END),COUNT(CASE WHEN s.stage='Rejected' THEN 1 END) FROM jobs j LEFT JOIN submissions s ON s.job_id=j.id WHERE j.company_id=?1 GROUP BY j.id,j.title ORDER BY j.id DESC").map_err(err)?;
+ let list=q.query_map(params![id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?))).map_err(err)?;
+ for row in list{let(job,a,b,c,d)=row.map_err(err)?;h.push_str(&format!("<tr><td>{}</td><td>{a}</td><td>{b}</td><td>{c}</td><td>{d}</td></tr>",escape(&job)));}
+ h.push_str("</table></section>");Ok(())
+}
+#[cfg(test)]mod tests{use super::*;#[test]fn money_format(){assert_eq!(money(12345),"$123.45");assert_eq!(money(5),"$0.05");}}
