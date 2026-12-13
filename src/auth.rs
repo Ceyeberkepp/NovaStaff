@@ -87,13 +87,15 @@ pub async fn mfa_page(State(a):State<Auth>,headers:HeaderMap)->Response{
  if s.mfa_enabled{return Html("<p>Authenticator MFA is enabled.</p><a href='/'>Return</a>").into_response()}
  let Some(key)=crate::mfa::secret() else{return StatusCode::SERVICE_UNAVAILABLE.into_response()};
  let encoded=crate::mfa::base32(&key);
+ let Some(qr)=crate::mfa::qr(&s.username,&encoded) else{return StatusCode::SERVICE_UNAVAILABLE.into_response()};
  // Hold an enrollment key only in the current in-memory session.
  if let Some(t)=token(&headers){let mut pending=a.enrollment.lock().unwrap();pending.retain(|_,(_,until)|*until>Instant::now());if pending.len()>=1024{return StatusCode::SERVICE_UNAVAILABLE.into_response()}pending.insert(t,(key,Instant::now()+Duration::from_secs(300)));}
- Html(format!(r#"<!doctype html><html><head><meta charset="utf-8"><title>Authenticator setup</title></head><body><h1>Authenticator setup</h1><p>In your authenticator app, add a time-based account named NovaStaff using this key: <strong>{encoded}</strong>. Use six digits and a 30-second interval. This key expires in five minutes if not confirmed.</p><form method="post" action="/mfa"><label>Current password <input type="password" name="password" required maxlength="72"></label><label>Authenticator code <input name="code" inputmode="numeric" maxlength="6" required></label><button>Enable MFA and sign out</button></form><a href="/">Cancel</a></body></html>"#)).into_response()
+ Html(format!(r#"<!doctype html><html><head><meta charset="utf-8"><title>Authenticator setup</title></head><body><h1>Authenticator setup</h1>{qr}<p>In your authenticator app, add a time-based account named NovaStaff using this key: <strong>{encoded}</strong>. Use six digits and a 30-second interval. This key expires in five minutes if not confirmed.</p><form method="post" action="/mfa"><label>Current password <input type="password" name="password" required maxlength="72"></label><label>Authenticator code <input name="code" inputmode="numeric" maxlength="6" required></label><button>Enable MFA and sign out</button></form><a href="/">Cancel</a></body></html>"#)).into_response()
 }
 #[derive(Deserialize)]pub struct MfaEnroll{password:String,code:String}
 pub async fn mfa_enable(State(a):State<Auth>,headers:HeaderMap,Form(f):Form<MfaEnroll>)->Response{
  if f.password.len()>72{return StatusCode::BAD_REQUEST.into_response()}
+ {let mut attempts=a.attempts.lock().unwrap();let now=Instant::now();attempts.retain(|t|now.duration_since(*t)<Duration::from_secs(60));if attempts.len()>=10{return StatusCode::TOO_MANY_REQUESTS.into_response()}attempts.push(now);}
  let Some(t)=token(&headers) else{return StatusCode::UNAUTHORIZED.into_response()};
  let Some(s)=a.sessions.lock().ok().and_then(|v|v.get(&t).cloned()) else{return StatusCode::UNAUTHORIZED.into_response()};
  if s.username=="admin"||s.mfa_enabled{return StatusCode::FORBIDDEN.into_response()}
@@ -101,9 +103,19 @@ pub async fn mfa_enable(State(a):State<Auth>,headers:HeaderMap,Form(f):Form<MfaE
  if until<=Instant::now(){return (StatusCode::BAD_REQUEST,"Enrollment expired").into_response()}
  let old=s.credential_version.clone();let ok=tokio::task::spawn_blocking(move||bcrypt::verify(f.password,&old).unwrap_or(false)).await.unwrap_or(false);
  let Some(step)=crate::mfa::verify(&key,&f.code,-1).filter(|_|ok) else{return (StatusCode::BAD_REQUEST,"Enrollment verification failed; start again").into_response()};
- let updated=a.db.lock().ok().and_then(|c|c.execute("INSERT INTO staff_mfa(username,secret,last_step) SELECT username,?1,?2 FROM staff_users WHERE username=?3 AND enabled=1 AND password_hash=?4",rusqlite::params![key.as_slice(),step,s.username,s.credential_version]).ok()).unwrap_or(0);
- if updated!=1{return StatusCode::FORBIDDEN.into_response()}
+ let Some(codes)=crate::mfa::recovery_codes() else{return StatusCode::SERVICE_UNAVAILABLE.into_response()};
+ let saved=(||->rusqlite::Result<bool>{
+  let mut c=a.db.lock().map_err(|_|rusqlite::Error::InvalidQuery)?;
+  let tx=c.transaction()?;
+  if tx.execute("INSERT INTO staff_mfa(username,secret,last_step) SELECT username,?1,?2 FROM staff_users WHERE username=?3 AND enabled=1 AND password_hash=?4",rusqlite::params![key.as_slice(),step,s.username,s.credential_version])?!=1{return Ok(false)}
+  for code in &codes{tx.execute("INSERT INTO mfa_recovery(username,digest) VALUES(?1,?2)",rusqlite::params![s.username,crate::mfa::recovery_digest(code)])?;}
+  tx.commit()?;Ok(true)
+ })().unwrap_or(false);
+ if !saved{return StatusCode::FORBIDDEN.into_response()}
  a.sessions.lock().unwrap().retain(|_,session|session.username!=s.username);
- logout(State(a),headers).await
+ let items=codes.iter().map(|code|format!("<li><code>{code}</code></li>")).collect::<Vec<_>>().join("");
+ let mut response=Html(format!(r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>MFA recovery codes</title></head><body><h1>MFA enabled</h1><p>Save these eight single-use recovery codes offline. They will not be shown again. Each can replace an authenticator code at sign-in. Do not share them.</p><ul>{items}</ul><p><a href="/login">Sign in again</a></p></body></html>"#)).into_response();
+ response.headers_mut().insert(header::SET_COOKIE,header::HeaderValue::from_static("__Host-novastaff=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0"));
+ response
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn origin_check(){let mut h=HeaderMap::new();h.insert(header::HOST,"192.168.0.53:8443".parse().unwrap());h.insert(header::ORIGIN,"https://192.168.0.53:8443".parse().unwrap());assert!(same_origin(&h));h.insert(header::ORIGIN,"https://other.example".parse().unwrap());assert!(!same_origin(&h));}}
