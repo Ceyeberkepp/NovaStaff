@@ -1,10 +1,11 @@
 use hmac::{Hmac,Mac};
 use sha1::Sha1;
+use sha2::{Sha256,Digest};
 use rand::{rngs::OsRng,RngCore};
 use rusqlite::{Connection,params,OptionalExtension};
 use std::time::{SystemTime,UNIX_EPOCH};
 pub fn init(c:&Connection)->rusqlite::Result<()>{
- c.execute_batch("CREATE TABLE IF NOT EXISTS staff_mfa(username TEXT PRIMARY KEY REFERENCES staff_users(username), secret BLOB NOT NULL CHECK(length(secret)=20), last_step INTEGER NOT NULL DEFAULT -1);")
+ c.execute_batch("CREATE TABLE IF NOT EXISTS staff_mfa(username TEXT PRIMARY KEY REFERENCES staff_users(username), secret BLOB NOT NULL CHECK(length(secret)=20), last_step INTEGER NOT NULL DEFAULT -1); CREATE TABLE IF NOT EXISTS mfa_recovery(username TEXT NOT NULL REFERENCES staff_mfa(username) ON DELETE CASCADE, digest TEXT NOT NULL, PRIMARY KEY(username,digest));")
 }
 pub fn secret()->Option<[u8;20]>{let mut key=[0;20];OsRng.try_fill_bytes(&mut key).ok()?;Some(key)}
 pub fn base32(key:&[u8])->String{
@@ -24,7 +25,21 @@ pub fn verify(key:&[u8],input:&str,last:i64)->Option<i64>{
 pub fn consume(c:&Connection,user:&str,input:&str)->rusqlite::Result<bool>{
  let row:Option<(Vec<u8>,i64)>=c.query_row("SELECT secret,last_step FROM staff_mfa WHERE username=?1",params![user],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
  let Some((key,last))=row else{return Ok(true)};
- let Some(step)=verify(&key,input,last) else{return Ok(false)};
+ let Some(step)=verify(&key,input,last) else{
+  let normalized=input.trim().to_ascii_uppercase();
+  if normalized.len()!=32||!normalized.bytes().all(|b|b.is_ascii_hexdigit()){return Ok(false)}
+  return Ok(c.execute("DELETE FROM mfa_recovery WHERE username=?1 AND digest=?2",params![user,recovery_digest(&normalized)])?==1)
+ };
  Ok(c.execute("UPDATE staff_mfa SET last_step=?1 WHERE username=?2 AND last_step<?1 AND secret=?3",params![step,user,key])?==1)
+}
+pub fn recovery_digest(code:&str)->String{format!("{:x}",Sha256::digest(code.as_bytes()))}
+pub fn recovery_codes()->Option<Vec<String>>{
+ let mut codes=Vec::new();for _ in 0..8{let mut key=[0u8;16];OsRng.try_fill_bytes(&mut key).ok()?;codes.push(key.iter().map(|b|format!("{b:02X}")).collect::<Vec<_>>().join(""));}Some(codes)
+}
+pub fn qr(user:&str,key:&str)->Option<String>{
+ if !user.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'){return None}
+ let uri=format!("otpauth://totp/NovaStaff:{user}?secret={key}&issuer=NovaStaff&algorithm=SHA1&digits=6&period=30");
+ let code=qrcode::QrCode::new(uri.as_bytes()).ok()?;
+ Some(code.render::<qrcode::render::svg::Color>().min_dimensions(220,220).build())
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn rfc_vector(){assert_eq!(code(b"12345678901234567890",1),Some(287082));assert_eq!(base32(b"foo"),"MZXW6");}}
