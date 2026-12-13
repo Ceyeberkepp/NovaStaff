@@ -3,15 +3,15 @@ use rand::{RngCore,rngs::OsRng};
 use std::{collections::HashMap,sync::{Arc,Mutex},time::{Instant,Duration}};
 use serde::Deserialize;
 #[derive(Clone)]
-pub struct Auth{hash:Arc<String>,sessions:Arc<Mutex<HashMap<String,Session>>>,attempts:Arc<Mutex<Vec<Instant>>>,db:crate::Db,enrollment:Arc<Mutex<HashMap<String,([u8;20],Instant)>>>}
+pub struct Auth{hash:Arc<String>,sessions:Arc<Mutex<HashMap<String,Session>>>,attempts:Arc<Mutex<Vec<Instant>>>,db:crate::Db,master:Arc<[u8;32]>,enrollment:Arc<Mutex<HashMap<String,([u8;20],Instant)>>>}
 #[derive(Clone)]struct Session{username:String,until:Instant,credential_version:String,mfa_enabled:bool}
 
 impl Auth {
- pub fn load(db:crate::Db)->Result<Self,Box<dyn std::error::Error>>{
+ pub fn load(db:crate::Db,master:[u8;32])->Result<Self,Box<dyn std::error::Error>>{
  let dir=std::env::var("CREDENTIALS_DIRECTORY")?;
  let raw=std::fs::read_to_string(std::path::Path::new(&dir).join("admin"))?;
  let hash=raw.lines().find_map(|l|l.strip_prefix("admin:")).filter(|h|h.starts_with("$2")).ok_or("Missing admin bcrypt credential")?.to_string();
- Ok(Self{hash:Arc::new(hash),sessions:Arc::new(Mutex::new(HashMap::new())),attempts:Arc::new(Mutex::new(Vec::new())),db,enrollment:Arc::new(Mutex::new(HashMap::new()))})
+ Ok(Self{hash:Arc::new(hash),sessions:Arc::new(Mutex::new(HashMap::new())),attempts:Arc::new(Mutex::new(Vec::new())),db,master:Arc::new(master),enrollment:Arc::new(Mutex::new(HashMap::new()))})
  }
 }
 const COOKIE:&str="__Host-novastaff";
@@ -59,7 +59,7 @@ pub async fn login(State(a):State<Auth>,headers:HeaderMap,Form(f):Form<Login>)->
  let credential_version=hash.clone();
  let ok=tokio::task::spawn_blocking(move||bcrypt::verify(f.password,&hash).unwrap_or(false)&&exists).await.unwrap_or(false);
  if !ok{return page("Invalid username or password.")}
- let mfa_enabled=if username=="admin"{false}else{let c=match a.db.lock(){Ok(c)=>c,Err(_)=>return StatusCode::SERVICE_UNAVAILABLE.into_response()};let enabled=c.query_row("SELECT EXISTS(SELECT 1 FROM staff_mfa WHERE username=?1)",[&username],|r|r.get::<_,bool>(0));match enabled{Ok(true)=>{if !crate::mfa::consume(&c,&username,&f.code).unwrap_or(false){return page("Invalid credentials or authenticator code.")}true},Ok(false)=>false,Err(_)=>return StatusCode::SERVICE_UNAVAILABLE.into_response()}};
+ let mfa_enabled=if username=="admin"{false}else{let c=match a.db.lock(){Ok(c)=>c,Err(_)=>return StatusCode::SERVICE_UNAVAILABLE.into_response()};let enabled=c.query_row("SELECT EXISTS(SELECT 1 FROM staff_mfa WHERE username=?1)",[&username],|r|r.get::<_,bool>(0));match enabled{Ok(true)=>{if !crate::mfa::consume(&c,&username,&f.code,&a.master).unwrap_or(false){return page("Invalid credentials or authenticator code.")}true},Ok(false)=>false,Err(_)=>return StatusCode::SERVICE_UNAVAILABLE.into_response()}};
  let mut bytes=[0u8;32];if OsRng.try_fill_bytes(&mut bytes).is_err(){return StatusCode::SERVICE_UNAVAILABLE.into_response()}
  let t=bytes.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
  {let mut sessions=a.sessions.lock().unwrap();sessions.retain(|_,s|s.until>Instant::now());if let Some(old)=token(&headers){sessions.remove(&old);}if sessions.len()>=1024{return StatusCode::SERVICE_UNAVAILABLE.into_response()}sessions.insert(t.clone(),Session{username,until:Instant::now()+TTL,credential_version,mfa_enabled});}
@@ -112,7 +112,8 @@ pub async fn mfa_enable(State(a):State<Auth>,headers:HeaderMap,Form(f):Form<MfaE
  let saved=(||->rusqlite::Result<bool>{
   let mut c=a.db.lock().map_err(|_|rusqlite::Error::InvalidQuery)?;
   let tx=c.transaction()?;
-  if tx.execute("INSERT INTO staff_mfa(username,secret,last_step) SELECT username,?1,?2 FROM staff_users WHERE username=?3 AND enabled=1 AND password_hash=?4",rusqlite::params![key.as_slice(),step,s.username,s.credential_version])?!=1{return Ok(false)}
+  if tx.execute("INSERT INTO staff_mfa(username,secret,last_step) SELECT username,?1,?2 FROM staff_users WHERE username=?3 AND enabled=1 AND password_hash=?4",rusqlite::params![[0u8;20].as_slice(),step,s.username,s.credential_version])?!=1{return Ok(false)}
+  crate::mfa::store(&tx,&s.username,&key,&a.master)?;
   tx.execute("DELETE FROM mfa_reenroll WHERE username=?1",[&s.username])?;
   for code in &codes{tx.execute("INSERT INTO mfa_recovery(username,digest) VALUES(?1,?2)",rusqlite::params![s.username,crate::mfa::recovery_digest(code)])?;}
   tx.commit()?;Ok(true)
