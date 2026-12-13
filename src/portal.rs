@@ -50,6 +50,7 @@ pub async fn home(State(db):State<Db>,Extension(actor):Extension<Principal>)->Re
  let list=q.query_map(params![id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?))).map_err(err)?;
  for row in list{let(d,m,s)=row.map_err(err)?;h.push_str(&format!("<tr><td>{}</td><td>{m}</td><td>{}</td></tr>",escape(&d),escape(&s)));}h.push_str("</table></section>");
  }
+ crate::interviews::candidate_view(&c,id,&mut h)?;
  h.push_str("</body></html>");Ok(Html(h))
 }
 #[derive(Deserialize)]pub struct Profile{skills:String}
