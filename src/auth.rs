@@ -38,7 +38,8 @@ pub async fn guard(State(a):State<Auth>,req:Request,next:Next)->Response{
  if !public&&authorized&&path!="/logout"&&path!="/password"&&path!="/mfa"&&role.as_deref()!=Some("Administrator"){
   let allowed=match role.as_deref(){Some("Recruiter")=>matches!(path,"/staff/recruitment"|"/companies"|"/jobs"|"/candidates"|"/submissions"|"/stage"|"/companyprofiles"|"/candidateprofiles"|"/jobdetails"),Some("Finance")=>matches!(path,"/staff/finance"|"/invoicedrafts"|"/issueinvoice"|"/invoicepayment"|"/invoice-print"|"/expenses"|"/laborcost"),_=>false};
   if path=="/"{return finish(Redirect::to(if role.as_deref()==Some("Recruiter"){"/staff/recruitment"}else{"/staff/finance"}).into_response())}
-  if !allowed{return finish(StatusCode::FORBIDDEN.into_response())}
+  let granted=session.as_ref().map(|s|a.db.lock().map(|c|crate::groups::allowed(&c,&s.username,path)).unwrap_or(false)).unwrap_or(false);
+  if !allowed&&!granted{return finish(StatusCode::FORBIDDEN.into_response())}
  }
  if !public&&!authorized{return finish(if method==Method::GET||method==Method::HEAD{Redirect::to("/login").into_response()}else{StatusCode::UNAUTHORIZED.into_response()})}
  finish(next.run(req).await)
