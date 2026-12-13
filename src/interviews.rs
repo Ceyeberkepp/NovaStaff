@@ -46,3 +46,11 @@ pub async fn review(State(db):State<Db>,Form(f):Form<Review>)->Result<Redirect,E
  Ok(Redirect::to("/#interviews"))
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn times(){assert!(time_valid("09:30"));assert!(!time_valid("24:00"));assert!(!time_valid("12:60"));assert!(!time_valid("é:00"));}}
+
+pub fn candidate_view(c:&Connection,id:i64,h:&mut String)->Result<(),Err>{
+ h.push_str("<section><h2>My interviews</h2><p>Confirmed times are coordinated by NovaStaff. Contact your recruiter for meeting details.</p><table><tr><th>Job</th><th>Date</th><th>Local time</th><th>Time zone</th><th>Mode</th><th>Status</th></tr>");
+ let mut q=c.prepare("SELECT j.title,i.proposed_date,i.proposed_time,i.zone,i.mode,i.status FROM interview_requests i JOIN submissions s ON s.id=i.submission_id JOIN jobs j ON j.id=s.job_id WHERE s.candidate_id=?1 AND i.status IN ('Confirmed','Cancelled') ORDER BY i.proposed_date DESC,i.proposed_time DESC").map_err(err)?;
+ let rows=q.query_map(params![id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?))).map_err(err)?;
+ for row in rows{let(j,d,t,z,m,s)=row.map_err(err)?;h.push_str(&format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",escape(&j),escape(&d),escape(&t),escape(&z),escape(&m),escape(&s)));}
+ h.push_str("</table></section>");Ok(())
+}
