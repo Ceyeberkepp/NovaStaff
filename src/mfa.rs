@@ -5,7 +5,7 @@ use rand::{rngs::OsRng,RngCore};
 use rusqlite::{Connection,params,OptionalExtension};
 use std::time::{SystemTime,UNIX_EPOCH};
 pub fn init(c:&Connection)->rusqlite::Result<()>{
- c.execute_batch("CREATE TABLE IF NOT EXISTS staff_mfa(username TEXT PRIMARY KEY REFERENCES staff_users(username), secret BLOB NOT NULL CHECK(length(secret)=20), last_step INTEGER NOT NULL DEFAULT -1); CREATE TABLE IF NOT EXISTS mfa_recovery(username TEXT NOT NULL REFERENCES staff_mfa(username) ON DELETE CASCADE, digest TEXT NOT NULL, PRIMARY KEY(username,digest));")
+ c.execute_batch("CREATE TABLE IF NOT EXISTS staff_mfa(username TEXT PRIMARY KEY REFERENCES staff_users(username), secret BLOB NOT NULL CHECK(length(secret)=20), last_step INTEGER NOT NULL DEFAULT -1); CREATE TABLE IF NOT EXISTS mfa_recovery(username TEXT NOT NULL REFERENCES staff_mfa(username) ON DELETE CASCADE, digest TEXT NOT NULL, PRIMARY KEY(username,digest)); CREATE TABLE IF NOT EXISTS mfa_reenroll(username TEXT PRIMARY KEY REFERENCES staff_users(username)); CREATE TABLE IF NOT EXISTS mfa_admin_events(id INTEGER PRIMARY KEY,username TEXT NOT NULL REFERENCES staff_users(username),action TEXT NOT NULL,reason TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);")
 }
 pub fn secret()->Option<[u8;20]>{let mut key=[0;20];OsRng.try_fill_bytes(&mut key).ok()?;Some(key)}
 pub fn base32(key:&[u8])->String{
