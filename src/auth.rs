@@ -35,6 +35,10 @@ pub async fn guard(State(a):State<Auth>,req:Request,next:Next)->Response{
  let session=token(req.headers()).and_then(|t|{let mut sessions=a.sessions.lock().unwrap();sessions.retain(|_,s|s.until>Instant::now());sessions.get(&t).cloned()});
  let role=session.as_ref().and_then(|s|if s.username=="admin"{Some("Administrator".to_string())}else{a.db.lock().ok()?.query_row("SELECT role FROM staff_users WHERE username=?1 AND enabled=1 AND password_hash=?2 AND (EXISTS(SELECT 1 FROM staff_mfa WHERE username=?1))=?3",rusqlite::params![s.username,s.credential_version,s.mfa_enabled],|r|r.get::<_,String>(0)).ok()});
  let authorized=role.is_some();
+ if !public&&authorized&&path!="/mfa"&&path!="/logout"{
+  let must=session.as_ref().map(|s|s.username!="admin"&&a.db.lock().map(|c|c.query_row("SELECT EXISTS(SELECT 1 FROM mfa_reenroll WHERE username=?1)",[&s.username],|r|r.get::<_,bool>(0)).unwrap_or(true)).unwrap_or(true)).unwrap_or(false);
+  if must{return finish(if method==Method::GET||method==Method::HEAD{Redirect::to("/mfa").into_response()}else{StatusCode::FORBIDDEN.into_response()})}
+ }
  if !public&&authorized&&path!="/logout"&&path!="/password"&&path!="/mfa"&&role.as_deref()!=Some("Administrator"){
   let allowed=match role.as_deref(){Some("Recruiter")=>matches!(path,"/staff/recruitment"|"/companies"|"/jobs"|"/candidates"|"/submissions"|"/stage"|"/companyprofiles"|"/candidateprofiles"|"/jobdetails"),Some("Finance")=>matches!(path,"/staff/finance"|"/invoicedrafts"|"/issueinvoice"|"/invoicepayment"|"/invoice-print"|"/expenses"|"/laborcost"),_=>false};
   if path=="/"{return finish(Redirect::to(if role.as_deref()==Some("Recruiter"){"/staff/recruitment"}else{"/staff/finance"}).into_response())}
@@ -109,6 +113,7 @@ pub async fn mfa_enable(State(a):State<Auth>,headers:HeaderMap,Form(f):Form<MfaE
   let mut c=a.db.lock().map_err(|_|rusqlite::Error::InvalidQuery)?;
   let tx=c.transaction()?;
   if tx.execute("INSERT INTO staff_mfa(username,secret,last_step) SELECT username,?1,?2 FROM staff_users WHERE username=?3 AND enabled=1 AND password_hash=?4",rusqlite::params![key.as_slice(),step,s.username,s.credential_version])?!=1{return Ok(false)}
+  tx.execute("DELETE FROM mfa_reenroll WHERE username=?1",[&s.username])?;
   for code in &codes{tx.execute("INSERT INTO mfa_recovery(username,digest) VALUES(?1,?2)",rusqlite::params![s.username,crate::mfa::recovery_digest(code)])?;}
   tx.commit()?;Ok(true)
  })().unwrap_or(false);
@@ -118,5 +123,42 @@ pub async fn mfa_enable(State(a):State<Auth>,headers:HeaderMap,Form(f):Form<MfaE
  let mut response=Html(format!(r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>MFA recovery codes</title></head><body><h1>MFA enabled</h1><p>Save these eight single-use recovery codes offline. They will not be shown again. Each can replace an authenticator code at sign-in. Do not share them.</p><ul>{items}</ul><p><a href="/login">Sign in again</a></p></body></html>"#)).into_response();
  response.headers_mut().insert(header::SET_COOKIE,header::HeaderValue::from_static("__Host-novastaff=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0"));
  response
+}
+#[derive(Deserialize)]pub struct MfaReset{username:String,password:String,reason:String}
+pub async fn mfa_reset(State(a):State<Auth>,headers:HeaderMap,Form(f):Form<MfaReset>)->Response{
+ let Some(actor)=token(&headers).and_then(|t|a.sessions.lock().ok()?.get(&t).cloned()) else{return StatusCode::UNAUTHORIZED.into_response()};
+ let target=f.username.trim().to_ascii_lowercase();
+ if actor.username!="admin"||!crate::staff_name(&target)||f.password.len()>72||!crate::valid(&f.reason,500){return StatusCode::FORBIDDEN.into_response()}
+ {let mut attempts=a.attempts.lock().unwrap();let now=Instant::now();attempts.retain(|t|now.duration_since(*t)<Duration::from_secs(60));if attempts.len()>=10{return StatusCode::TOO_MANY_REQUESTS.into_response()}attempts.push(now);}
+ let hash=a.hash.clone();if !tokio::task::spawn_blocking(move||bcrypt::verify(f.password,&hash).unwrap_or(false)).await.unwrap_or(false){return StatusCode::FORBIDDEN.into_response()}
+ let saved=(||->rusqlite::Result<bool>{
+  let mut c=a.db.lock().map_err(|_|rusqlite::Error::InvalidQuery)?;
+  let tx=c.transaction()?;
+  // Disable the account atomically, so a lost second factor cannot downgrade login to password-only.
+  if tx.execute("UPDATE staff_users SET enabled=0 WHERE username=?1 AND EXISTS(SELECT 1 FROM staff_mfa WHERE username=?1)",[&target])?!=1{return Ok(false)}
+  tx.execute("DELETE FROM staff_mfa WHERE username=?1",[&target])?;
+  tx.execute("INSERT INTO mfa_admin_events(username,action,reason) VALUES(?1,'Reset and disabled',?2)",rusqlite::params![target,f.reason.trim()])?;
+  tx.commit()?;Ok(true)
+ })().unwrap_or(false);
+ if !saved{return (StatusCode::BAD_REQUEST,"MFA reset failed").into_response()}
+ a.sessions.lock().unwrap().retain(|_,s|s.username!=target);
+ Redirect::to("/#administration").into_response()
+}
+#[derive(Deserialize)]pub struct MfaRestore{username:String,password:String,new_password:String}
+pub async fn mfa_restore(State(a):State<Auth>,headers:HeaderMap,Form(f):Form<MfaRestore>)->Response{
+ let Some(actor)=token(&headers).and_then(|t|a.sessions.lock().ok()?.get(&t).cloned()) else{return StatusCode::UNAUTHORIZED.into_response()};
+ let target=f.username.trim().to_ascii_lowercase();
+ if actor.username!="admin"||!crate::staff_name(&target)||f.password.len()>72||!(12..=72).contains(&f.new_password.len()){return StatusCode::FORBIDDEN.into_response()}
+ {let mut attempts=a.attempts.lock().unwrap();let now=Instant::now();attempts.retain(|t|now.duration_since(*t)<Duration::from_secs(60));if attempts.len()>=10{return StatusCode::TOO_MANY_REQUESTS.into_response()}attempts.push(now);}
+ let hash=a.hash.clone();let new_hash=tokio::task::spawn_blocking(move||if bcrypt::verify(f.password,&hash).unwrap_or(false){bcrypt::hash(f.new_password,12).ok()}else{None}).await.ok().flatten();
+ let Some(new_hash)=new_hash else{return StatusCode::FORBIDDEN.into_response()};
+ let saved=(||->rusqlite::Result<bool>{let mut c=a.db.lock().map_err(|_|rusqlite::Error::InvalidQuery)?;let tx=c.transaction()?;
+ if tx.execute("UPDATE staff_users SET enabled=1,password_hash=?1 WHERE username=?2 AND enabled=0 AND NOT EXISTS(SELECT 1 FROM staff_mfa WHERE username=?2) AND EXISTS(SELECT 1 FROM mfa_admin_events WHERE username=?2 AND action='Reset and disabled')",rusqlite::params![new_hash,target])?!=1{return Ok(false)}
+ tx.execute("INSERT INTO mfa_reenroll(username) VALUES(?1) ON CONFLICT(username) DO NOTHING",[&target])?;
+ tx.execute("INSERT INTO mfa_admin_events(username,action,reason) VALUES(?1,'Restore','New password; MFA reenrollment required')",[&target])?;
+ tx.commit()?;Ok(true)})().unwrap_or(false);
+ if !saved{return (StatusCode::BAD_REQUEST,"Account restoration failed").into_response()}
+ a.sessions.lock().unwrap().retain(|_,s|s.username!=target);
+ Redirect::to("/#administration").into_response()
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn origin_check(){let mut h=HeaderMap::new();h.insert(header::HOST,"192.168.0.53:8443".parse().unwrap());h.insert(header::ORIGIN,"https://192.168.0.53:8443".parse().unwrap());assert!(same_origin(&h));h.insert(header::ORIGIN,"https://other.example".parse().unwrap());assert!(!same_origin(&h));}}
