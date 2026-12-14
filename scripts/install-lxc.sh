@@ -7,7 +7,7 @@ source /root/.cargo/env
 cargo test
 cargo build --release
 apt-get update
-apt-get install -y nginx apache2-utils openssl
+apt-get install -y nginx apache2-utils openssl sqlite3 python3
 ipaddr="$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++)if($i=="src"){print $(i+1);exit}}')"
 [[ "$ipaddr" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Cannot detect IPv4"; exit 1; }
 id novastaff >/dev/null 2>&1 || useradd --system --home /var/lib/novastaff --shell /usr/sbin/nologin novastaff
