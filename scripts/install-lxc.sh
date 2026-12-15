@@ -7,7 +7,7 @@ source /root/.cargo/env
 cargo test
 cargo build --release
 apt-get update
-apt-get install -y nginx apache2-utils openssl sqlite3 python3
+apt-get install -y nginx apache2-utils openssl sqlite3 python3 age
 ipaddr="$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++)if($i=="src"){print $(i+1);exit}}')"
 [[ "$ipaddr" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Cannot detect IPv4"; exit 1; }
 id novastaff >/dev/null 2>&1 || useradd --system --home /var/lib/novastaff --shell /usr/sbin/nologin novastaff
@@ -90,7 +90,7 @@ ln -sfn /etc/nginx/sites-available/novastaff /etc/nginx/sites-enabled/novastaff
 nginx -t
 install -d -m 0700 /var/backups/novastaff
 install -d -m 0755 /usr/local/lib/novastaff
-install -m 0755 scripts/backup.sh scripts/verify-backup.sh /usr/local/lib/novastaff/
+install -m 0755 scripts/backup.sh scripts/verify-backup.sh scripts/export-backup.sh scripts/verify-encrypted-backup.sh /usr/local/lib/novastaff/
 install -m 0644 deploy/novastaff-backup.service deploy/novastaff-backup.timer /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable novastaff nginx
