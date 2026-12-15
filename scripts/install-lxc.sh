@@ -88,6 +88,10 @@ server {
 CONF
 ln -sfn /etc/nginx/sites-available/novastaff /etc/nginx/sites-enabled/novastaff
 nginx -t
+install -d -m 0700 /var/backups/novastaff
+install -d -m 0755 /usr/local/lib/novastaff
+install -m 0755 scripts/backup.sh scripts/verify-backup.sh /usr/local/lib/novastaff/
+install -m 0644 deploy/novastaff-backup.service deploy/novastaff-backup.timer /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable novastaff nginx
 systemctl restart novastaff
@@ -95,6 +99,7 @@ systemctl is-active --quiet novastaff
 curl --fail --silent http://127.0.0.1:8080/login | grep -q "Welcome back"
 [[ "$(curl --silent -o /dev/null -w "%{http_code}" http://127.0.0.1:8080/)" == 303 ]]
 systemctl restart nginx
+systemctl enable --now novastaff-backup.timer
 echo "NovaStaff test gateway: https://$ipaddr:$port/"
 echo "Username: admin. Use password you configured. Self-signed certificate; verify before trusting."
 echo "Synthetic data only. Native single-admin authentication is enabled; full RBAC and production security are still pending."
