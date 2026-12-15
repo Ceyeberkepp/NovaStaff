@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-[[ $# == 1 ]] || { echo "Usage: bash scripts/verify-backup.sh ARCHIVE"; exit 1; }
+[[ $# == 1 || $# == 2 ]] || { echo "Usage: bash scripts/verify-backup.sh ARCHIVE [--stage]"; exit 1; }
+[[ $# == 1 || "$2" == "--stage" ]] || exit 1
+if [[ $# == 2 ]]; then [[ $EUID == 0 ]] || exit 1; install -d -m 0700 /var/backups/novastaff/recovery; fi
 command -v sqlite3 >/dev/null
-stage="$(mktemp -d)"
+if [[ $# == 2 ]]; then stage="$(mktemp -d /var/backups/novastaff/recovery/stage.XXXXXXXX)"; else stage="$(mktemp -d)"; fi
 trap 'rm -rf -- "$stage"' EXIT
 python3 - "$1" "$stage" <<'PY'
 import sys, tarfile, pathlib, shutil, hashlib
@@ -29,4 +31,9 @@ PY
 [[ "$(stat -c %s "$stage/mfa.key")" == 32 ]]
 [[ "$(sqlite3 "$stage/novastaff.db" "PRAGMA integrity_check;")" == ok ]]
 [[ -z "$(sqlite3 "$stage/novastaff.db" "PRAGMA foreign_key_check;")" ]]
-echo "Backup integrity verified. No live data changed."
+if [[ $# == 2 ]]; then
+ trap - EXIT
+ echo "Verified recovery files: $stage (root-only; no live data changed)"
+else
+ echo "Backup integrity verified. No live data changed."
+fi
