@@ -338,6 +338,7 @@ async fn staffreset(State(db):State<Db>,Form(f):Form<StaffReset>)->Result<Redire
 #[tokio::main]async fn main()->Result<(),Box<dyn std::error::Error>>{
  let mut c=Connection::open("novastaff.db")?;init(&c)?;documents::init(&c)?;mfa::init(&c)?;groups::init(&c)?;identity::init(&c)?;portal::init(&c)?;company_portal::init(&c)?;interviews::init(&c)?;notifications::init(&c)?;email::init(&c)?;
  let master=mfa::load_master()?;
+ documents::migrate(&mut c,&master).map_err(std::io::Error::other)?;
  mfa::migrate(&mut c,&master)?;
  let db=Arc::new(Mutex::new(c));
  let auth=auth::Auth::load(db.clone(),master)?;
