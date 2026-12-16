@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
+source "$(dirname "$0")/update-status.sh"
 [[ $EUID == 0 && $# == 2 && "$2" == "--confirm-data-rollback" ]] || { echo "Usage: rollback.sh CHECKPOINT --confirm-data-rollback"; exit 1; }
 checkpoint="$(realpath -e -- "$1")"
 [[ "$(dirname "$checkpoint")" == /var/backups/novastaff-updates && "$(basename "$checkpoint")" =~ ^update\.[A-Za-z0-9]+$ ]] || exit 1
@@ -43,6 +44,7 @@ mv -T "$bin.rollback" "$bin"
 if systemctl start novastaff; then
  for n in $(seq 1 30); do
   if systemctl is-active --quiet novastaff && curl -fsS --max-time 2 http://127.0.0.1:8080/login | grep -q 'Welcome back' && [[ "$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/)" == 303 ]]; then
+   publish_update_status rollback "$(cat "$checkpoint/target-commit")" || echo "Unable to publish update status" >&2
    echo "Rollback passed local checks. Validate business records and public login before resuming operations."
    echo "Rescue copy: $rescue"
    exit 0
