@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
+source "$(dirname "$0")/update-status.sh"
 [[ $EUID == 0 ]] || { echo "Run as root"; exit 1; }
 [[ $# == 1 && "$1" =~ ^[0-9a-f]{40}$ ]] || { echo "Usage: bash scripts/update.sh APPROVED_COMMIT_SHA"; exit 1; }
 target="$1"
@@ -46,10 +47,12 @@ if install -m 0755 "$build/target/release/novastaff" /usr/local/bin/novastaff.ne
  mv -T /usr/local/bin/novastaff.new /usr/local/bin/novastaff &&
  systemctl start novastaff && health; then
  printf '%s\n' "$target" > "$checkpoint/deployed-commit"
+ publish_update_status passed "$target" || echo "Unable to publish update status" >&2
  echo "Update passed local health checks. Check public login and business workflows."
  echo "Checkpoint: $checkpoint"
 else
  systemctl stop novastaff || true
+ publish_update_status failed "$target" || echo "Unable to publish update status" >&2
  echo "Update failed. Service stopped to prevent writes to migrated data." >&2
  echo "Preserved prior binary and database: $checkpoint" >&2
  echo "Manual recovery required; automatic rollback is unsafe after database migrations or external side effects." >&2
