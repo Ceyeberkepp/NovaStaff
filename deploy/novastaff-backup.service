@@ -11,5 +11,5 @@ PrivateTmp=true
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/backups/novastaff /run/lock
+ReadWritePaths=/var/backups/novastaff /var/lib/novastaff-backup-status /run/lock /var/lib/novastaff
 TimeoutStartSec=30min
