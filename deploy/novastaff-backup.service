@@ -1,0 +1,15 @@
+[Unit]
+Description=NovaStaff online backup
+After=novastaff.service
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+ExecStart=/bin/bash /usr/local/lib/novastaff/backup.sh
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/backups/novastaff /var/lib/novastaff-backup-status /run/lock /var/lib/novastaff
+TimeoutStartSec=30min
