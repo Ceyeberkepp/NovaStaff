@@ -32,7 +32,8 @@ systemctl stop novastaff
 if ! (sqlite3 /var/lib/novastaff/novastaff.db ".backup '$checkpoint/novastaff.db'" &&
  [[ "$(sqlite3 "$checkpoint/novastaff.db" 'PRAGMA integrity_check;')" == ok ]] &&
  cp -a /etc/novastaff "$checkpoint/config" &&
- cp -a /etc/nginx/sites-available/novastaff "$checkpoint/nginx.conf"); then
+ cp -a /etc/nginx/sites-available/novastaff "$checkpoint/nginx.conf" &&
+ (cd "$checkpoint"; sha256sum novastaff novastaff.db config/mfa.key > SHA256SUMS)); then
  systemctl start novastaff
  echo "Checkpoint failed; update aborted" >&2
  exit 1
