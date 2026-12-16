@@ -24,6 +24,19 @@ out="$dest/novastaff-$(date -u +%Y%m%dT%H%M%SZ)-$(basename "$archive" | cut -d. 
 bash "$(dirname "$0")/verify-backup.sh" "$archive"
 mv -T "$archive" "$out"
 archive=""
+# Publish only aggregate status, never archive contents or credentials.
+statusdir=/var/lib/novastaff-backup-status
+if [[ -d "$statusdir" && ! -L "$statusdir" ]]; then
+ statusfile="$(mktemp "$statusdir/.status.XXXXXXXX")"
+ if printf '%s\n%s\n' "$(date -u +%s)" "$(stat -c %s "$out")" > "$statusfile" &&
+    chown root:novastaff "$statusfile" && chmod 0640 "$statusfile" &&
+    mv -T "$statusfile" "$statusdir/latest"; then
+  :
+ else
+  rm -f -- "$statusfile"
+  echo "Backup saved, but status publication failed" >&2
+ fi
+fi
 echo "Backup: $out"
 echo "Contains credentials and personal data; keep root-only and encrypt before offsite transfer."
 
