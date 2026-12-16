@@ -89,6 +89,7 @@ CONF
 ln -sfn /etc/nginx/sites-available/novastaff /etc/nginx/sites-enabled/novastaff
 nginx -t
 install -d -m 0700 /var/backups/novastaff
+install -d -o root -g novastaff -m 0750 /var/lib/novastaff-backup-status
 install -d -m 0755 /usr/local/lib/novastaff
 install -m 0755 scripts/backup.sh scripts/verify-backup.sh scripts/export-backup.sh scripts/verify-encrypted-backup.sh /usr/local/lib/novastaff/
 install -m 0644 deploy/novastaff-backup.service deploy/novastaff-backup.timer /etc/systemd/system/
