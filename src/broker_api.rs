@@ -31,3 +31,25 @@ pub async fn intake(State(db):State<Db>,headers:HeaderMap,Json(f):Json<Intake>)-
  match inserted{Ok(1)=>(StatusCode::CREATED,Json(Receipt{id:c.last_insert_rowid(),status:"Pending".into()})).into_response(),Ok(0)=>failure(StatusCode::CONFLICT,"External reference already staged"),_=>failure(StatusCode::SERVICE_UNAVAILABLE,"Unavailable")}
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn credentials(){let mut h=HeaderMap::new();let t="a".repeat(64);h.insert(header::AUTHORIZATION,format!("Bearer {t}").parse().unwrap());assert_eq!(bearer(&h),Some(t.as_str()));h.insert(header::COOKIE,"session=x".parse().unwrap());assert!(bearer(&h).is_none());assert_eq!(hash("abc"),"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");}}
+
+#[derive(Deserialize)]pub struct Issue{company_id:i64,label:String,days:i64}
+#[derive(Deserialize)]pub struct Revoke{id:i64}
+pub fn render(c:&Connection,h:&mut String)->Result<(),crate::Err>{
+ h.push_str(r#"<section id="api-management" class="workspace"><div class="eyebrow">SYSTEM ADMINISTRATION</div><h2>Native API management</h2><p>Broker intake credentials are scoped to one broker and expire. Store issued secrets securely; they are displayed only once.</p><form method="post" action="/api-keys/issue"><label>Broker company ID <input name="company_id" type="number" min="1" required></label><label>Label <input name="label" maxlength="100" required></label><label>Lifetime in days <input name="days" type="number" min="1" max="90" value="30" required></label><button>Issue key</button></form><div class="tablewrap"><table><tr><th>ID</th><th>Broker</th><th>Label</th><th>Enabled</th><th>Expires UTC</th><th>Last used UTC</th></tr>"#);
+ h.push_str(&crate::rows(c,"SELECT CAST(k.id AS TEXT),c.name,k.label,CASE WHEN k.enabled=1 THEN 'Yes' ELSE 'No' END,k.expires_at,COALESCE(k.last_used_at,'Never') FROM broker_api_keys k JOIN companies c ON c.id=k.company_id ORDER BY k.id DESC").map_err(crate::err)?.join(""));
+ h.push_str(r#"</table></div><form method="post" action="/api-keys/revoke"><label>Key ID <input name="id" type="number" min="1" required></label><button>Revoke key</button></form></section>"#);Ok(())
+}
+pub async fn issue(State(db):State<Db>,axum::Form(f):axum::Form<Issue>)->Result<axum::response::Html<String>,crate::Err>{
+ use rand::{rngs::OsRng,RngCore};
+ if f.company_id<=0||!crate::valid(&f.label,100)||!(1..=90).contains(&f.days){return Err(crate::bad())}
+ let mut bytes=[0u8;32];OsRng.try_fill_bytes(&mut bytes).map_err(|_|(StatusCode::SERVICE_UNAVAILABLE,"Unavailable".into()))?;
+ let token=bytes.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+ let c=db.lock().map_err(|_|crate::bad())?;
+ if c.execute("INSERT INTO broker_api_keys(company_id,token_hash,label,expires_at) SELECT id,?2,?3,datetime('now',?4) FROM companies WHERE id=?1 AND kind='Broker'",params![f.company_id,hash(&token),f.label.trim(),format!("+{} days",f.days)]).map_err(crate::err)?!=1{return Err(crate::bad())}
+ Ok(axum::response::Html(format!("<!doctype html><html><head><meta charset='utf-8'><title>API key</title></head><body><h1>Copy API key now</h1><p>This secret will not be shown again.</p><pre>{token}</pre><a href='/#api-management'>Return to API management</a></body></html>")))
+}
+pub async fn revoke(State(db):State<Db>,axum::Form(f):axum::Form<Revoke>)->Result<axum::response::Redirect,crate::Err>{
+ let c=db.lock().map_err(|_|crate::bad())?;
+ if c.execute("UPDATE broker_api_keys SET enabled=0 WHERE id=?1 AND enabled=1",params![f.id]).map_err(crate::err)?!=1{return Err(crate::bad())}
+ Ok(axum::response::Redirect::to("/#api-management"))
+}
