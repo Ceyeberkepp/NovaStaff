@@ -11,6 +11,7 @@ mod webhook_vault;
 mod webhook_retries;
 mod webhook_destinations;
 mod webhook_reservations;
+mod webhook_network;
 mod identity;
 mod groups;
 mod mfa;
