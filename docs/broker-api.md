@@ -1,0 +1,11 @@
+ # Native broker API v1
+
+POST /api/v1/broker/requisitions accepts JSON fields reference, title, state, model, description and openings. Send Authorization: Bearer TOKEN over HTTPS from a machine client, with no Cookie or Origin headers. The broker is determined by the credential, not the request. Issue a 1–90 day key in administrator API management; retain the secret securely. Revoke compromised credentials. Each valid key is limited to 60 parsed requests per UTC minute. Successful intake returns HTTP 201 with id and Pending status; duplicate reference returns 409. Staff must approve intake before job creation. No automatic publishing or candidate transfer. The deployed Nginx configuration currently clears Authorization globally: before enabling this endpoint, explicitly allow forwarding only on the exact API location, retain HTTPS and existing Host behavior, and test unauthorized requests and revocation. Existing browser authentication must remain unchanged. Compilation, proxy integration and end-to-end tests are required before external use.
+
+## Read endpoints
+
+GET /api/v1/broker/requisitions?after=0&limit=50 returns items and next_after (null when exhausted). Page size is 1–100. GET /api/v1/broker/requisitions/{id} returns an individual receipt and review status. Records belonging to other brokers return 404, just like missing records. Internal review notes, candidate details and credentials are excluded. All three endpoints share the per-key quota. Forward Authorization only for the collection path and numeric detail path; do not enable a broad API proxy exception. Verify tenant isolation, revocation and pagination before deploying.
+
+## Bulk intake
+
+POST /api/v1/broker/requisitions/bulk accepts an object with an items array of 1–25 requisitions using the same fields as single intake. Request body limit is 512 KiB. All records are staged atomically under the authenticated broker; invalid data or duplicate references cause the entire batch to fail. Success returns 201 and an items array of receipts in input order. Each batch counts as one request toward the existing per-key quota; maximum theoretical throughput is 1,500 records/minute per key. All items require staff review. Add the exact bulk path to the narrowly scoped authorization-forwarding proxy configuration only after security testing.

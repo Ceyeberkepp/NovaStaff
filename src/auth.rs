@@ -30,6 +30,9 @@ fn page(error:&str)->Response{Html(include_str!("login.html").replace("{{ERROR}}
 fn finish(mut r:Response)->Response{r.headers_mut().insert(header::CACHE_CONTROL,header::HeaderValue::from_static("no-store"));r.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS,header::HeaderValue::from_static("nosniff"));r.headers_mut().insert(header::X_FRAME_OPTIONS,header::HeaderValue::from_static("DENY"));r}
 pub async fn guard(State(a):State<Auth>,mut req:Request,next:Next)->Response{
  let path=req.uri().path();let method=req.method();
+ // This exact machine endpoint authenticates its own bearer token; browser routes retain origin and session checks.
+ let broker_detail=path.strip_prefix("/api/v1/broker/requisitions/").map(|v|!v.is_empty()&&v.len()<=19&&v.bytes().all(|b|b.is_ascii_digit())).unwrap_or(false);
+ if (path=="/api/v1/broker/requisitions"&&(method==Method::POST||method==Method::GET))||(broker_detail&&method==Method::GET)||(path=="/api/v1/broker/requisitions/bulk"&&method==Method::POST){return finish(next.run(req).await)}
  if method==Method::POST&&!same_origin(req.headers()){return finish(StatusCode::FORBIDDEN.into_response())}
  let public=matches!(path,"/login"|"/assets/brand/icon.svg"|"/assets/brand/logo-light.svg"|"/assets/brand/logo-dark.svg"|"/favicon.ico");
  let session=token(req.headers()).and_then(|t|{let mut sessions=a.sessions.lock().unwrap();sessions.retain(|_,s|s.until>Instant::now());sessions.get(&t).cloned()});
