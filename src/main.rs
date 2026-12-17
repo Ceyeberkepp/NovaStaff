@@ -6,6 +6,7 @@ mod notifications;
 mod email;
 mod integration_events;
 mod webhook_subscriptions;
+mod webhook_signing;
 mod identity;
 mod groups;
 mod mfa;
