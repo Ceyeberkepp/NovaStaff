@@ -27,10 +27,11 @@ fn authorize(c:&mut Connection,headers:&HeaderMap)->Result<i64,Response>{
  if tx.commit().is_err(){return Err(failure(StatusCode::SERVICE_UNAVAILABLE,"Unavailable"))}
  Ok(company)
 }
+fn valid_intake(f:&Intake)->bool{!(!crate::valid(&f.reference,200)||!crate::valid(&f.title,200)||!crate::valid(&f.description,10000)||!matches!(f.state.as_str(),"GA"|"TN"|"AL"|"FL")||!matches!(f.model.as_str(),"W-2"|"1099"|"C2C"|"Direct hire")||!(1..=10000).contains(&f.openings))}
 pub async fn intake(State(db):State<Db>,headers:HeaderMap,Json(f):Json<Intake>)->Response{
  let mut c=match db.lock(){Ok(c)=>c,Err(_)=>return failure(StatusCode::SERVICE_UNAVAILABLE,"Unavailable")};
  let company=match authorize(&mut c,&headers){Ok(v)=>v,Err(e)=>return e};
- if !crate::valid(&f.reference,200)||!crate::valid(&f.title,200)||!crate::valid(&f.description,10000)||!matches!(f.state.as_str(),"GA"|"TN"|"AL"|"FL")||!matches!(f.model.as_str(),"W-2"|"1099"|"C2C"|"Direct hire")||!(1..=10000).contains(&f.openings){return failure(StatusCode::BAD_REQUEST,"Invalid requisition")}
+ if !valid_intake(&f){return failure(StatusCode::BAD_REQUEST,"Invalid requisition")}
  let inserted=c.execute("INSERT INTO broker_imports(company_id,external_ref,title,state,model,description,openings) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(company_id,external_ref) DO NOTHING",params![company,f.reference.trim(),f.title.trim(),f.state,f.model,f.description.trim(),f.openings]);
  match inserted{Ok(1)=>(StatusCode::CREATED,Json(Receipt{id:c.last_insert_rowid(),status:"Pending".into()})).into_response(),Ok(0)=>failure(StatusCode::CONFLICT,"External reference already staged"),_=>failure(StatusCode::SERVICE_UNAVAILABLE,"Unavailable")}
 }
@@ -79,4 +80,44 @@ pub async fn status(State(db):State<Db>,headers:HeaderMap,axum::extract::Path(id
  let company=match authorize(&mut c,&headers){Ok(v)=>v,Err(e)=>return e};
  match c.query_row("SELECT id,external_ref,title,state,model,openings,status,created_at,reviewed_at FROM broker_imports WHERE company_id=?1 AND id=?2",params![company,id],record){
  Ok(item)=>Json(item).into_response(),Err(rusqlite::Error::QueryReturnedNoRows)=>failure(StatusCode::NOT_FOUND,"Requisition not found"),Err(_)=>failure(StatusCode::SERVICE_UNAVAILABLE,"Unavailable")}
+}
+
+#[derive(Deserialize)]#[serde(deny_unknown_fields)]
+pub struct Batch{items:Vec<Intake>}
+fn insert_batch(c:&mut Connection,company:i64,items:&[Intake])->Result<Vec<Receipt>,(StatusCode,&'static str)>{
+ if items.is_empty()||items.len()>25{return Err((StatusCode::BAD_REQUEST,"Batch must contain 1 to 25 requisitions"))}
+ let mut refs=std::collections::HashSet::new();
+ for f in items{
+  if !valid_intake(f){return Err((StatusCode::BAD_REQUEST,"Invalid requisition in batch"))}
+  if !refs.insert(f.reference.trim()){return Err((StatusCode::CONFLICT,"Duplicate reference in batch"))}
+ }
+ let unavailable=(StatusCode::SERVICE_UNAVAILABLE,"Unavailable");
+ let tx=c.transaction().map_err(|_|unavailable)?;
+ let mut receipts=Vec::with_capacity(items.len());
+ for f in items{
+  let n=tx.execute("INSERT INTO broker_imports(company_id,external_ref,title,state,model,description,openings) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(company_id,external_ref) DO NOTHING",params![company,f.reference.trim(),f.title.trim(),f.state,f.model,f.description.trim(),f.openings]).map_err(|_|unavailable)?;
+  if n!=1{return Err((StatusCode::CONFLICT,"External reference already staged; entire batch rejected"))}
+  receipts.push(Receipt{id:tx.last_insert_rowid(),status:"Pending".into()});
+ }
+ tx.commit().map_err(|_|unavailable)?;Ok(receipts)
+}
+pub async fn bulk(State(db):State<Db>,headers:HeaderMap,Json(f):Json<Batch>)->Response{
+ let mut c=match db.lock(){Ok(c)=>c,Err(_)=>return failure(StatusCode::SERVICE_UNAVAILABLE,"Unavailable")};
+ let company=match authorize(&mut c,&headers){Ok(v)=>v,Err(e)=>return e};
+ match insert_batch(&mut c,company,&f.items){
+ Ok(items)=>(StatusCode::CREATED,Json(serde_json::json!({"items":items}))).into_response(),
+ Err((status,msg))=>failure(status,msg)}
+}
+#[cfg(test)]mod batch_tests{use super::*;
+ fn item(reference:&str)->Intake{Intake{reference:reference.into(),title:"Test".into(),state:"GA".into(),model:"W-2".into(),description:"Test description".into(),openings:1}}
+ #[test]fn atomic_batch(){
+ let mut c=Connection::open_in_memory().unwrap();crate::init(&c).unwrap();crate::broker_imports::init(&c).unwrap();
+ c.execute("INSERT INTO companies(id,name,kind) VALUES(1,'A','Broker'),(2,'B','Broker')",[]).unwrap();
+ assert!(insert_batch(&mut c,1,&[item("old")]).is_ok());
+ assert!(insert_batch(&mut c,1,&[item("new"),item("old")]).is_err());
+ assert_eq!(c.query_row("SELECT COUNT(*) FROM broker_imports",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+ assert!(insert_batch(&mut c,2,&[item("old")]).is_ok());
+ assert!(insert_batch(&mut c,1,&[item("dupe"),item(" dupe ")]).is_err());
+ assert!(insert_batch(&mut c,1,&[]).is_err());
+ }
 }
