@@ -13,26 +13,27 @@ fn bearer(h:&HeaderMap)->Option<&str>{
  if t.len()!=64||!t.bytes().all(|b|b.is_ascii_hexdigit()){return None}Some(t)
 }
 pub fn init(c:&Connection)->rusqlite::Result<()>{
- c.execute_batch("CREATE TABLE IF NOT EXISTS broker_api_keys(id INTEGER PRIMARY KEY,company_id INTEGER NOT NULL REFERENCES companies(id),token_hash TEXT NOT NULL UNIQUE CHECK(length(token_hash)=64),label TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),expires_at TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,last_used_at TEXT); CREATE TABLE IF NOT EXISTS broker_api_usage(key_id INTEGER PRIMARY KEY REFERENCES broker_api_keys(id),minute INTEGER NOT NULL,count INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS broker_api_scopes(key_id INTEGER NOT NULL REFERENCES broker_api_keys(id),scope TEXT NOT NULL CHECK(scope IN ('requisitions.read','requisitions.write')),PRIMARY KEY(key_id,scope));")
+ c.execute_batch("CREATE TABLE IF NOT EXISTS broker_api_keys(id INTEGER PRIMARY KEY,company_id INTEGER NOT NULL REFERENCES companies(id),token_hash TEXT NOT NULL UNIQUE CHECK(length(token_hash)=64),label TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),expires_at TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,last_used_at TEXT); CREATE TABLE IF NOT EXISTS broker_api_usage(key_id INTEGER PRIMARY KEY REFERENCES broker_api_keys(id),minute INTEGER NOT NULL,count INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS broker_api_scopes(key_id INTEGER NOT NULL REFERENCES broker_api_keys(id),scope TEXT NOT NULL CHECK(scope IN ('requisitions.read','requisitions.write')),PRIMARY KEY(key_id,scope)); CREATE TABLE IF NOT EXISTS broker_api_audit(id INTEGER PRIMARY KEY,key_id INTEGER NOT NULL REFERENCES broker_api_keys(id),operation TEXT NOT NULL,decision TEXT NOT NULL CHECK(decision IN ('Authorized','Scope denied','Quota denied')),created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP); CREATE INDEX IF NOT EXISTS broker_api_audit_key_idx ON broker_api_audit(key_id,id);")
 }
 fn failure(status:StatusCode,msg:&'static str)->Response{(status,Json(serde_json::json!({"error":msg}))).into_response()}
-fn authorize(c:&mut Connection,headers:&HeaderMap,scope:&str)->Result<i64,Response>{
+fn authorize(c:&mut Connection,headers:&HeaderMap,scope:&str,operation:&str)->Result<i64,Response>{
  let Some(token)=bearer(headers) else{return Err(failure(StatusCode::UNAUTHORIZED,"Bearer credential required"))};
  let tx=match c.transaction(){Ok(t)=>t,Err(_)=>return Err(failure(StatusCode::SERVICE_UNAVAILABLE,"Unavailable"))};
  let (key,company):(i64,i64)=match tx.query_row("SELECT k.id,k.company_id FROM broker_api_keys k JOIN companies c ON c.id=k.company_id WHERE k.token_hash=?1 AND k.enabled=1 AND k.expires_at>CURRENT_TIMESTAMP AND c.kind='Broker'",params![hash(token)],|r|Ok((r.get(0)?,r.get(1)?))){Ok(v)=>v,Err(rusqlite::Error::QueryReturnedNoRows)=>return Err(failure(StatusCode::UNAUTHORIZED,"Invalid or expired credential")),Err(_)=>return Err(failure(StatusCode::SERVICE_UNAVAILABLE,"Unavailable"))};
  let granted:bool=match tx.query_row("SELECT EXISTS(SELECT 1 FROM broker_api_scopes WHERE key_id=?1 AND scope=?2)",params![key,scope],|r|r.get(0)){Ok(v)=>v,Err(_)=>return Err(failure(StatusCode::SERVICE_UNAVAILABLE,"Unavailable"))};
- if !granted{return Err(failure(StatusCode::FORBIDDEN,"Credential lacks required scope"))}
+ if !granted{if tx.execute("INSERT INTO broker_api_audit(key_id,operation,decision) VALUES(?1,?2,'Scope denied')",params![key,operation]).is_err()||tx.commit().is_err(){return Err(failure(StatusCode::SERVICE_UNAVAILABLE,"Unavailable"))}return Err(failure(StatusCode::FORBIDDEN,"Credential lacks required scope"))}
  let minute=chrono::Utc::now().timestamp()/60;
  let usage=tx.execute("INSERT INTO broker_api_usage(key_id,minute,count) VALUES(?1,?2,1) ON CONFLICT(key_id) DO UPDATE SET count=CASE WHEN minute=excluded.minute THEN count+1 ELSE 1 END,minute=excluded.minute WHERE minute!=excluded.minute OR count<60",params![key,minute]);
- match usage{Ok(0)=>return Err(failure(StatusCode::TOO_MANY_REQUESTS,"Rate limit exceeded")),Ok(1)=>{},_=>return Err(failure(StatusCode::SERVICE_UNAVAILABLE,"Unavailable"))}
+ match usage{Ok(0)=>{return Err(failure(StatusCode::TOO_MANY_REQUESTS,"Rate limit exceeded"))},Ok(1)=>{},_=>return Err(failure(StatusCode::SERVICE_UNAVAILABLE,"Unavailable"))}
  if tx.execute("UPDATE broker_api_keys SET last_used_at=CURRENT_TIMESTAMP WHERE id=?1",params![key]).is_err(){return Err(failure(StatusCode::SERVICE_UNAVAILABLE,"Unavailable"))}
+ if tx.execute("INSERT INTO broker_api_audit(key_id,operation,decision) VALUES(?1,?2,'Authorized')",params![key,operation]).is_err(){return Err(failure(StatusCode::SERVICE_UNAVAILABLE,"Unavailable"))}
  if tx.commit().is_err(){return Err(failure(StatusCode::SERVICE_UNAVAILABLE,"Unavailable"))}
  Ok(company)
 }
 fn valid_intake(f:&Intake)->bool{!(!crate::valid(&f.reference,200)||!crate::valid(&f.title,200)||!crate::valid(&f.description,10000)||!matches!(f.state.as_str(),"GA"|"TN"|"AL"|"FL")||!matches!(f.model.as_str(),"W-2"|"1099"|"C2C"|"Direct hire")||!(1..=10000).contains(&f.openings))}
 pub async fn intake(State(db):State<Db>,headers:HeaderMap,Json(f):Json<Intake>)->Response{
  let mut c=match db.lock(){Ok(c)=>c,Err(_)=>return failure(StatusCode::SERVICE_UNAVAILABLE,"Unavailable")};
- let company=match authorize(&mut c,&headers,"requisitions.write"){Ok(v)=>v,Err(e)=>return e};
+ let company=match authorize(&mut c,&headers,"requisitions.write","requisition.create"){Ok(v)=>v,Err(e)=>return e};
  if !valid_intake(&f){return failure(StatusCode::BAD_REQUEST,"Invalid requisition")}
  let inserted=c.execute("INSERT INTO broker_imports(company_id,external_ref,title,state,model,description,openings) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(company_id,external_ref) DO NOTHING",params![company,f.reference.trim(),f.title.trim(),f.state,f.model,f.description.trim(),f.openings]);
  match inserted{Ok(1)=>(StatusCode::CREATED,Json(Receipt{id:c.last_insert_rowid(),status:"Pending".into()})).into_response(),Ok(0)=>failure(StatusCode::CONFLICT,"External reference already staged"),_=>failure(StatusCode::SERVICE_UNAVAILABLE,"Unavailable")}
@@ -44,7 +45,7 @@ pub async fn intake(State(db):State<Db>,headers:HeaderMap,Json(f):Json<Intake>)-
 pub fn render(c:&Connection,h:&mut String)->Result<(),crate::Err>{
  h.push_str(r#"<section id="api-management" class="workspace"><div class="eyebrow">SYSTEM ADMINISTRATION</div><h2>Native API management</h2><p>Broker intake credentials are scoped to one broker and expire. Store issued secrets securely; they are displayed only once.</p><form method="post" action="/api-keys/issue"><label>Broker company ID <input name="company_id" type="number" min="1" required></label><label>Label <input name="label" maxlength="100" required></label><label>Lifetime in days <input name="days" type="number" min="1" max="90" value="30" required></label><label>Permission <select name="scope"><option value="read">Read only</option><option value="write">Write only</option><option value="both">Read and write</option></select></label><button>Issue key</button></form><div class="tablewrap"><table><tr><th>ID</th><th>Broker</th><th>Label</th><th>Scopes</th><th>Enabled</th><th>Expires UTC</th><th>Last used UTC</th></tr>"#);
  h.push_str(&crate::rows(c,"SELECT CAST(k.id AS TEXT),c.name,k.label,COALESCE((SELECT group_concat(scope,', ') FROM broker_api_scopes WHERE key_id=k.id),'None - reissue'),CASE WHEN k.enabled=1 THEN 'Yes' ELSE 'No' END,k.expires_at,COALESCE(k.last_used_at,'Never') FROM broker_api_keys k JOIN companies c ON c.id=k.company_id ORDER BY k.id DESC").map_err(crate::err)?.join(""));
- h.push_str(r#"</table></div><form method="post" action="/api-keys/revoke"><label>Key ID <input name="id" type="number" min="1" required></label><button>Revoke key</button></form></section>"#);Ok(())
+ h.push_str(r#"</table></div><form method="post" action="/api-keys/revoke"><label>Key ID <input name="id" type="number" min="1" required></label><button>Revoke key</button></form><h3>API authorization activity</h3><p>Shows accepted authorization and scope denial, not final request outcomes. Invalid credentials and quota denials are not persisted.</p><div class="tablewrap"><table><tr><th>Key ID</th><th>Operation</th><th>Decision</th><th>UTC</th></tr>"#);h.push_str(&crate::rows(c,"SELECT CAST(key_id AS TEXT),operation,decision,created_at FROM broker_api_audit ORDER BY id DESC LIMIT 200").map_err(crate::err)?.join(""));h.push_str("</table></div></section>");Ok(())
 }
 pub async fn issue(State(db):State<Db>,axum::Form(f):axum::Form<Issue>)->Result<axum::response::Html<String>,crate::Err>{
  use rand::{rngs::OsRng,RngCore};
@@ -69,7 +70,7 @@ fn default_limit()->i64{50}
 fn record(r:&rusqlite::Row<'_>)->rusqlite::Result<Requisition>{Ok(Requisition{id:r.get(0)?,reference:r.get(1)?,title:r.get(2)?,state:r.get(3)?,model:r.get(4)?,openings:r.get(5)?,status:r.get(6)?,created_at:r.get(7)?,reviewed_at:r.get(8)?})}
 pub async fn list(State(db):State<Db>,headers:HeaderMap,axum::extract::Query(p):axum::extract::Query<Page>)->Response{
  let mut c=match db.lock(){Ok(c)=>c,Err(_)=>return failure(StatusCode::SERVICE_UNAVAILABLE,"Unavailable")};
- let company=match authorize(&mut c,&headers,"requisitions.read"){Ok(v)=>v,Err(e)=>return e};
+ let company=match authorize(&mut c,&headers,"requisitions.read","requisition.list"){Ok(v)=>v,Err(e)=>return e};
  if p.after<0||!(1..=100).contains(&p.limit){return failure(StatusCode::BAD_REQUEST,"Invalid pagination")}
  let result=(||->rusqlite::Result<Vec<Requisition>>{
  let mut q=c.prepare("SELECT id,external_ref,title,state,model,openings,status,created_at,reviewed_at FROM broker_imports WHERE company_id=?1 AND id>?2 ORDER BY id LIMIT ?3")?;
@@ -80,7 +81,7 @@ pub async fn list(State(db):State<Db>,headers:HeaderMap,axum::extract::Query(p):
 }
 pub async fn status(State(db):State<Db>,headers:HeaderMap,axum::extract::Path(id):axum::extract::Path<i64>)->Response{
  let mut c=match db.lock(){Ok(c)=>c,Err(_)=>return failure(StatusCode::SERVICE_UNAVAILABLE,"Unavailable")};
- let company=match authorize(&mut c,&headers,"requisitions.read"){Ok(v)=>v,Err(e)=>return e};
+ let company=match authorize(&mut c,&headers,"requisitions.read","requisition.get"){Ok(v)=>v,Err(e)=>return e};
  match c.query_row("SELECT id,external_ref,title,state,model,openings,status,created_at,reviewed_at FROM broker_imports WHERE company_id=?1 AND id=?2",params![company,id],record){
  Ok(item)=>Json(item).into_response(),Err(rusqlite::Error::QueryReturnedNoRows)=>failure(StatusCode::NOT_FOUND,"Requisition not found"),Err(_)=>failure(StatusCode::SERVICE_UNAVAILABLE,"Unavailable")}
 }
@@ -106,7 +107,7 @@ fn insert_batch(c:&mut Connection,company:i64,items:&[Intake])->Result<Vec<Recei
 }
 pub async fn bulk(State(db):State<Db>,headers:HeaderMap,Json(f):Json<Batch>)->Response{
  let mut c=match db.lock(){Ok(c)=>c,Err(_)=>return failure(StatusCode::SERVICE_UNAVAILABLE,"Unavailable")};
- let company=match authorize(&mut c,&headers,"requisitions.write"){Ok(v)=>v,Err(e)=>return e};
+ let company=match authorize(&mut c,&headers,"requisitions.write","requisition.bulk"){Ok(v)=>v,Err(e)=>return e};
  match insert_batch(&mut c,company,&f.items){
  Ok(items)=>(StatusCode::CREATED,Json(serde_json::json!({"items":items}))).into_response(),
  Err((status,msg))=>failure(status,msg)}
