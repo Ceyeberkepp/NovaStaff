@@ -1,0 +1,3 @@
+ # Contract templates
+
+Use organization-approved source text. Supported variables are `{{company_name}}`, `{{company_kind}}`, `{{contract_title}}`, `{{effective_date}}`, `{{end_date}}`, and `{{billing_rate}}` (USD per hour). Company details are read from the selected company record; dates and rate must be explicitly supplied when used. Unknown placeholders or missing values reject generation. Values are substituted once, never recursively. Draft text is snapshotted and does not change if the template or company changes. Review and approve the generated text before external execution. This feature does not calculate rates, execute signatures or certify legal compliance.
