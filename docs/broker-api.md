@@ -5,3 +5,7 @@ POST /api/v1/broker/requisitions accepts JSON fields reference, title, state, mo
 ## Read endpoints
 
 GET /api/v1/broker/requisitions?after=0&limit=50 returns items and next_after (null when exhausted). Page size is 1–100. GET /api/v1/broker/requisitions/{id} returns an individual receipt and review status. Records belonging to other brokers return 404, just like missing records. Internal review notes, candidate details and credentials are excluded. All three endpoints share the per-key quota. Forward Authorization only for the collection path and numeric detail path; do not enable a broad API proxy exception. Verify tenant isolation, revocation and pagination before deploying.
+
+## Bulk intake
+
+POST /api/v1/broker/requisitions/bulk accepts an object with an items array of 1–25 requisitions using the same fields as single intake. Request body limit is 512 KiB. All records are staged atomically under the authenticated broker; invalid data or duplicate references cause the entire batch to fail. Success returns 201 and an items array of receipts in input order. Each batch counts as one request toward the existing per-key quota; maximum theoretical throughput is 1,500 records/minute per key. All items require staff review. Add the exact bulk path to the narrowly scoped authorization-forwarding proxy configuration only after security testing.
