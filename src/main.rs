@@ -8,6 +8,7 @@ mod integration_events;
 mod webhook_subscriptions;
 mod webhook_signing;
 mod webhook_vault;
+mod webhook_retries;
 mod identity;
 mod groups;
 mod mfa;
@@ -340,7 +341,7 @@ async fn staffreset(State(db):State<Db>,Form(f):Form<StaffReset>)->Result<Redire
  Ok(Redirect::to("/#administration"))
 }
 #[tokio::main]async fn main()->Result<(),Box<dyn std::error::Error>>{
- let mut c=Connection::open("novastaff.db")?;init(&c)?;documents::init(&c)?;mfa::init(&c)?;groups::init(&c)?;identity::init(&c)?;portal::init(&c)?;company_portal::init(&c)?;interviews::init(&c)?;notifications::init(&c)?;email::init(&c)?;integration_events::init(&c)?;webhook_subscriptions::init(&c)?;webhook_vault::init(&c)?;
+ let mut c=Connection::open("novastaff.db")?;init(&c)?;documents::init(&c)?;mfa::init(&c)?;groups::init(&c)?;identity::init(&c)?;portal::init(&c)?;company_portal::init(&c)?;interviews::init(&c)?;notifications::init(&c)?;email::init(&c)?;integration_events::init(&c)?;webhook_subscriptions::init(&c)?;webhook_vault::init(&c)?;webhook_retries::init(&c)?;
  let master=mfa::load_master()?;webhook_vault::configure(&master)?;
  mfa::migrate(&mut c,&master)?;
  let db=Arc::new(Mutex::new(c));
