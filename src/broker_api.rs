@@ -1,0 +1,33 @@
+use axum::{extract::{State,Json},http::{HeaderMap,StatusCode,header},response::{IntoResponse,Response}};
+use rusqlite::{Connection,params};
+use serde::{Deserialize,Serialize};
+use sha2::{Sha256,Digest};
+use crate::Db;
+#[derive(Deserialize)]#[serde(deny_unknown_fields)]
+pub struct Intake{reference:String,title:String,state:String,model:String,description:String,openings:i64}
+#[derive(Serialize)]struct Receipt{id:i64,status:String}
+fn hash(token:&str)->String{format!("{:x}",Sha256::digest(token.as_bytes()))}
+fn bearer(h:&HeaderMap)->Option<&str>{
+ if h.contains_key(header::COOKIE)||h.contains_key(header::ORIGIN)||h.get_all(header::AUTHORIZATION).iter().count()!=1{return None}
+ let t=h.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")?;
+ if t.len()!=64||!t.bytes().all(|b|b.is_ascii_hexdigit()){return None}Some(t)
+}
+pub fn init(c:&Connection)->rusqlite::Result<()>{
+ c.execute_batch("CREATE TABLE IF NOT EXISTS broker_api_keys(id INTEGER PRIMARY KEY,company_id INTEGER NOT NULL REFERENCES companies(id),token_hash TEXT NOT NULL UNIQUE CHECK(length(token_hash)=64),label TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),expires_at TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,last_used_at TEXT); CREATE TABLE IF NOT EXISTS broker_api_usage(key_id INTEGER PRIMARY KEY REFERENCES broker_api_keys(id),minute INTEGER NOT NULL,count INTEGER NOT NULL);")
+}
+fn failure(status:StatusCode,msg:&'static str)->Response{(status,Json(serde_json::json!({"error":msg}))).into_response()}
+pub async fn intake(State(db):State<Db>,headers:HeaderMap,Json(f):Json<Intake>)->Response{
+ let Some(token)=bearer(&headers) else{return failure(StatusCode::UNAUTHORIZED,"Bearer credential required")};
+ let mut c=match db.lock(){Ok(c)=>c,Err(_)=>return failure(StatusCode::SERVICE_UNAVAILABLE,"Unavailable")};
+ let tx=match c.transaction(){Ok(t)=>t,Err(_)=>return failure(StatusCode::SERVICE_UNAVAILABLE,"Unavailable")};
+ let (key,company):(i64,i64)=match tx.query_row("SELECT k.id,k.company_id FROM broker_api_keys k JOIN companies c ON c.id=k.company_id WHERE k.token_hash=?1 AND k.enabled=1 AND k.expires_at>CURRENT_TIMESTAMP AND c.kind='Broker'",params![hash(token)],|r|Ok((r.get(0)?,r.get(1)?))){Ok(v)=>v,Err(rusqlite::Error::QueryReturnedNoRows)=>return failure(StatusCode::UNAUTHORIZED,"Invalid or expired credential"),Err(_)=>return failure(StatusCode::SERVICE_UNAVAILABLE,"Unavailable")};
+ let minute=chrono::Utc::now().timestamp()/60;
+ let usage=tx.execute("INSERT INTO broker_api_usage(key_id,minute,count) VALUES(?1,?2,1) ON CONFLICT(key_id) DO UPDATE SET count=CASE WHEN minute=excluded.minute THEN count+1 ELSE 1 END,minute=excluded.minute WHERE minute!=excluded.minute OR count<60",params![key,minute]);
+ match usage{Ok(0)=>return failure(StatusCode::TOO_MANY_REQUESTS,"Rate limit exceeded"),Ok(1)=>{},_=>return failure(StatusCode::SERVICE_UNAVAILABLE,"Unavailable")}
+ if tx.execute("UPDATE broker_api_keys SET last_used_at=CURRENT_TIMESTAMP WHERE id=?1",params![key]).is_err(){return failure(StatusCode::SERVICE_UNAVAILABLE,"Unavailable")}
+ if tx.commit().is_err(){return failure(StatusCode::SERVICE_UNAVAILABLE,"Unavailable")}
+ if !crate::valid(&f.reference,200)||!crate::valid(&f.title,200)||!crate::valid(&f.description,10000)||!matches!(f.state.as_str(),"GA"|"TN"|"AL"|"FL")||!matches!(f.model.as_str(),"W-2"|"1099"|"C2C"|"Direct hire")||!(1..=10000).contains(&f.openings){return failure(StatusCode::BAD_REQUEST,"Invalid requisition")}
+ let inserted=c.execute("INSERT INTO broker_imports(company_id,external_ref,title,state,model,description,openings) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(company_id,external_ref) DO NOTHING",params![company,f.reference.trim(),f.title.trim(),f.state,f.model,f.description.trim(),f.openings]);
+ match inserted{Ok(1)=>(StatusCode::CREATED,Json(Receipt{id:c.last_insert_rowid(),status:"Pending".into()})).into_response(),Ok(0)=>failure(StatusCode::CONFLICT,"External reference already staged"),_=>failure(StatusCode::SERVICE_UNAVAILABLE,"Unavailable")}
+}
+#[cfg(test)]mod tests{use super::*;#[test]fn credentials(){let mut h=HeaderMap::new();let t="a".repeat(64);h.insert(header::AUTHORIZATION,format!("Bearer {t}").parse().unwrap());assert_eq!(bearer(&h),Some(t.as_str()));h.insert(header::COOKIE,"session=x".parse().unwrap());assert!(bearer(&h).is_none());assert_eq!(hash("abc"),"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");}}
