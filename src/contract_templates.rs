@@ -53,6 +53,7 @@ pub async fn draft(State(db):State<Db>,Form(f):Form<Draft>)->Result<Redirect,Err
  tx.execute("INSERT INTO contracts(company_id,title,kind,reference,status,notes) VALUES(?1,?2,?3,'','Draft','Generated from versioned template; review required')",params![f.company_id,f.title.trim(),kind]).map_err(|_|bad())?;
  let id=tx.last_insert_rowid();
  tx.execute("INSERT INTO contract_template_drafts(contract_id,template_id,body) VALUES(?1,?2,?3)",params![id,f.template_id,body]).map_err(err)?;
+ if !f.end_date.is_empty(){tx.execute("INSERT INTO contract_terms(contract_id,effective_date,end_date) VALUES(?1,?2,?3)",params![id,f.effective_date,f.end_date]).map_err(err)?;}
  tx.commit().map_err(err)?;Ok(Redirect::to("/#contract-templates"))
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn template_types(){assert!(kind("Statement of work"));assert!(!kind("Executed externally"));}}
