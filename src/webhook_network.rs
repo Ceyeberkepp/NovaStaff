@@ -1,4 +1,5 @@
-//! Conservative outbound policy. No network requests or DNS resolution are performed here.
+//! Conservative outbound policy and opt-in HTTPS transport primitives.
+pub mod transport;
 use std::net::{IpAddr,Ipv4Addr,Ipv6Addr,SocketAddr};
 fn v4(ip:Ipv4Addr)->bool{
  let [a,b,c,_]=ip.octets();
