@@ -7,7 +7,7 @@ pub fn init(c:&Connection)->rusqlite::Result<()>{
  c.execute_batch("CREATE TABLE IF NOT EXISTS webhook_attempts(id INTEGER PRIMARY KEY,queue_id INTEGER NOT NULL REFERENCES webhook_queue(id),attempt INTEGER NOT NULL CHECK(attempt BETWEEN 1 AND 5),result TEXT NOT NULL CHECK(result IN ('Delivered','Transient failure','Permanent failure','Uncertain')),http_status INTEGER CHECK(http_status BETWEEN 100 AND 599),recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,next_at INTEGER,UNIQUE(queue_id,attempt));")
 }
 pub fn render(c:&Connection,h:&mut String)->Result<(),Err>{
- h.push_str(r#"<h3>Delivery attempt history</h3><p>No network worker is enabled. This table is reserved for future delivery outcomes. Uncertain outcomes require review; they are not automatically retried.</p><div class="tablewrap"><table><tr><th>Queue ID</th><th>Attempt</th><th>Result</th><th>HTTP status</th><th>Recorded UTC</th><th>Next retry UTC</th></tr>"#);
+ h.push_str(r#"<h3>Delivery attempt history</h3><p>Records outcomes from the optional metadata delivery worker. Uncertain outcomes require review; they are not automatically retried.</p><div class="tablewrap"><table><tr><th>Queue ID</th><th>Attempt</th><th>Result</th><th>HTTP status</th><th>Recorded UTC</th><th>Next retry UTC</th></tr>"#);
  h.push_str(&crate::rows(c,"SELECT CAST(queue_id AS TEXT),CAST(attempt AS TEXT),result,COALESCE(CAST(http_status AS TEXT),''),recorded_at,COALESCE(datetime(next_at,'unixepoch'),'') FROM webhook_attempts ORDER BY id DESC LIMIT 200").map_err(err)?.join(""));h.push_str("</table></div>");Ok(())
 }
 /// For a future authorized worker. Records an outcome, not a reservation or network operation.
