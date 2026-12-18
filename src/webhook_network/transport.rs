@@ -93,6 +93,21 @@ fn classify(code: u16) -> Outcome {
 }
 
 impl PreparedDelivery {
+    /// Manual proof request only. Never sends the challenge token, credentials or job data.
+    pub async fn verify_endpoint(self, expected: &str, authorize: impl FnOnce() -> bool) -> bool {
+        if expected.len()!=64 || !expected.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
+           || self.prepared.elapsed()>=PLAN_LIMIT || !authorize() || self.prepared.elapsed()>=PLAN_LIMIT {return false}
+        let response=self.client.get(self.url)
+            .header("Cache-Control","no-cache, no-store")
+            .header("Connection","close")
+            .send().await;
+        let Ok(response)=response else{return false};
+        if response.status().as_u16()!=200{return false}
+        let values=response.headers().get_all("X-NovaStaff-Verification");
+        let mut tokens=values.iter();
+        matches!(tokens.next(),Some(value) if value.as_bytes()==expected.as_bytes()) && tokens.next().is_none()
+    }
+
     /// Consumes the plan so every attempt resolves and validates its own address.
     /// authorize must recheck reservation, destination revision, secret version,
     /// tenant ownership and deployment egress policy immediately before dispatch.
