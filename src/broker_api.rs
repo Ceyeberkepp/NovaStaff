@@ -1,4 +1,5 @@
 //! Native, opt-in broker API. Browser sessions cannot authenticate API requests.
+pub mod developer;
 use axum::{extract::{State,Path,Query,Form,DefaultBodyLimit,Request,Extension},http::{HeaderMap,StatusCode,header},middleware::{self,Next},response::{Html,Redirect,Response,IntoResponse},routing::{get,post},Json,Router};
 use rand::{rngs::OsRng,RngCore};
 use rusqlite::{Connection,OptionalExtension,TransactionBehavior,params};
@@ -29,7 +30,8 @@ pub fn init(c:&Connection)->rusqlite::Result<()>{
  description TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'Submitted'
  CHECK(status IN ('Submitted','Under review','Accepted','Declined')),
  review_note TEXT NOT NULL DEFAULT '', job_id INTEGER UNIQUE REFERENCES jobs(id),
- created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(company_id,external_ref));")
+ created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(company_id,external_ref));")?;
+ developer::init(c)
 }
 fn digest(token:&str)->Option<[u8;32]>{
  let rest=token.strip_prefix(PREFIX)?;
@@ -153,7 +155,8 @@ async fn security(State(db):State<Db>,mut req:Request,next:Next)->Response{
  let mut response=match API_SLOTS.try_acquire(){
   Err(_)=>fail(StatusCode::TOO_MANY_REQUESTS,"API busy").into_response(),
   Ok(_permit)=>{
-   let scope=if req.uri().path()=="/api/v1/broker/jobs"{"jobs:read"}else{"requests:write"};
+   let endpoint=match req.uri().path(){"/api/v1/broker/jobs"=>"jobs","/api/v1/broker/requests"=>"intake",_=>"request_status"};
+   let scope=if endpoint=="jobs"{"jobs:read"}else{"requests:write"};
    let principal={
     match db.lock(){
      Ok(mut c)=>auth(&mut c,req.headers(),scope),
@@ -161,7 +164,7 @@ async fn security(State(db):State<Db>,mut req:Request,next:Next)->Response{
     }
    };
    match principal{
-    Ok(p)=>{req.extensions_mut().insert(p);next.run(req).await},
+    Ok(p)=>{let key=p.key;req.extensions_mut().insert(p);let result=next.run(req).await;if let Ok(mut c)=db.lock(){let _=developer::record(&mut c,key,endpoint,result.status().as_u16(),now());}result},
     Err(error)=>error.into_response(),
    }
   }
@@ -183,7 +186,7 @@ pub fn render(c:&Connection,h:&mut String)->Result<(),Err>{
  h.push_str(&crate::rows(c,"SELECT CAST(k.id AS TEXT),c.name,k.label,k.scope,CASE WHEN revoked_at IS NOT NULL THEN 'Revoked' WHEN expires_at<=CAST(strftime('%s','now') AS INTEGER) THEN 'Expired' ELSE 'Active' END,datetime(expires_at,'unixepoch') FROM broker_api_keys k JOIN companies c ON c.id=k.company_id ORDER BY k.id DESC LIMIT 200").map_err(err)?.join(""));
  h.push_str(r#"</table></div><h3>Incoming API staffing requests</h3><p>Review and explicitly convert accepted requests to internal jobs. No automatic hiring or publication.</p><form method="post" action="/broker-api-review"><label>Request ID <input name="id" type="number" min="1" required></label><label>Status <select name="status"><option>Under review</option><option>Accepted</option><option>Declined</option></select></label><label>Review note <input name="note" maxlength="1000" required></label><button>Save review</button></form><form method="post" action="/broker-api-convert"><label>Accepted request ID <input name="id" type="number" min="1" required></label><button>Create internal job</button></form><div class="tablewrap"><table><tr><th>ID</th><th>Company</th><th>External reference</th><th>Title</th><th>State / model</th><th>Openings</th><th>Requirements</th><th>Status</th><th>Review note</th><th>Job</th></tr>"#);
  h.push_str(&crate::rows(c,"SELECT CAST(r.id AS TEXT),c.name,r.external_ref,r.title,r.state||' / '||r.model,CAST(r.openings AS TEXT),r.description,r.status,r.review_note,COALESCE(CAST(r.job_id AS TEXT),'') FROM broker_api_requests r JOIN companies c ON c.id=r.company_id ORDER BY r.id DESC LIMIT 200").map_err(err)?.join(""));
- h.push_str("</table></div></section>");Ok(())
+ h.push_str("</table></div></section>");developer::render_admin(c,h)
 }
 
 #[cfg(test)]mod tests{
