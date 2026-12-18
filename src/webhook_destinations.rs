@@ -4,7 +4,7 @@ pub fn init(c:&Connection)->rusqlite::Result<()>{
  c.execute_batch("CREATE TABLE IF NOT EXISTS webhook_destinations(subscription_id INTEGER PRIMARY KEY REFERENCES webhook_subscriptions(id),url TEXT NOT NULL,revision INTEGER NOT NULL CHECK(revision>0),updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);")
 }
 // Accept a conservative HTTPS URL subset. DNS and egress checks are still required at delivery time.
-fn destination(s:&str)->bool{
+pub(crate) fn destination(s:&str)->bool{
  if s.len()>1024||!s.is_ascii()||s.bytes().any(|b|b<=32||b>=127)||s.contains(['\\','?','#','%','@']){return false}
  let Some(rest)=s.strip_prefix("https://") else{return false};
  let Some((host,path))=rest.split_once('/') else{return false};
