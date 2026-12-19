@@ -31,6 +31,7 @@ pub fn init(c:&Connection)->rusqlite::Result<()>{
  CREATE TRIGGER IF NOT EXISTS native_signed_document_no_update BEFORE UPDATE ON documents WHEN EXISTS(SELECT 1 FROM native_signature_receipts WHERE document_id=OLD.id) BEGIN SELECT RAISE(ABORT,'Signed document is immutable'); END;
  CREATE TRIGGER IF NOT EXISTS native_signed_document_no_delete BEFORE DELETE ON documents WHEN EXISTS(SELECT 1 FROM native_signature_receipts WHERE document_id=OLD.id) BEGIN SELECT RAISE(ABORT,'Signed document is immutable'); END;")
 }
+fn enabled()->bool{std::env::var("NOVASTAFF_NATIVE_SIGNATURES").ok().as_deref()==Some("1")}
 fn now()->i64{chrono::Utc::now().timestamp()}
 fn digest(b:&[u8])->String{format!("{:x}",Sha256::digest(b))}
 fn missing()->Err{(StatusCode::NOT_FOUND,"Signing request not available".into())}
@@ -62,6 +63,7 @@ fn issue(c:&mut Connection,doc:i64,user:&str,ts:i64)->rusqlite::Result<bool>{
  tx.commit()?;Ok(n==1)
 }
 pub async fn issue_form(State(db):State<Db>,Form(f):Form<Issue>)->Result<Redirect,Err>{
+ if !enabled(){return Err((StatusCode::SERVICE_UNAVAILABLE,"Native signing preview is disabled".into()))}
  let mut c=db.lock().map_err(|_|bad())?;
  if !issue(&mut c,f.document_id,&f.signer,now()).map_err(err)?{return Err(bad())}
  Ok(Redirect::to("/#native-signatures"))
@@ -95,6 +97,7 @@ fn attempt(c:&Connection,user:&str,ts:i64)->rusqlite::Result<bool>{
 }
 #[derive(Deserialize)]pub struct Accept{id:i64,typed_name:String,consent:String,code:String}
 pub async fn accept(State(db):State<Db>,Extension(actor):Extension<Principal>,Form(f):Form<Accept>)->Result<Redirect,Err>{
+ if !enabled(){return Err((StatusCode::SERVICE_UNAVAILABLE,"Native signing preview is disabled".into()))}
  let name=f.typed_name.trim();
  if !crate::valid(name,200)||name.chars().any(char::is_control)||f.consent!="yes"||f.code.len()!=6||!f.code.bytes().all(|b|b.is_ascii_digit()){return Err(bad())}
  let master=MASTER.get().ok_or_else(bad)?;let mut c=db.lock().map_err(|_|bad())?;
@@ -120,7 +123,7 @@ pub async fn decline(State(db):State<Db>,Extension(actor):Extension<Principal>,F
 fn receipt(c:&Connection,id:i64)->Result<Response,Err>{
  let(doc,user,name,hash,consent,ts,stored):(i64,String,String,String,String,i64,String)=c.query_row("SELECT document_id,signer,typed_name,document_sha256,consent,signed_at,seal FROM native_signature_receipts WHERE request_id=?1",params![id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional().map_err(err)?.ok_or_else(missing)?;
  let(bytes,actual)=document(c,doc).map_err(err)?;
- if actual!=hash||digest(&bytes)!=hash||seal(MASTER.get().ok_or_else(bad)?,id,doc,&user,&name,&hash,&consent,ts).as_deref()!=Some(&stored){return Err((StatusCode::CONFLICT,"Receipt integrity check failed".into()))}
+ if actual!=hash||digest(&bytes)!=hash||seal(MASTER.get().ok_or_else(bad)?,id,doc,&user,&name,&hash,&consent,ts).as_deref()!=Some(stored.as_str()){return Err((StatusCode::CONFLICT,"Receipt integrity check failed".into()))}
  let text=format!("NovaStaff electronic signature evidence\nRequest: {id}\nDocument: {doc}\nAccount: {user}\nTyped name: {name}\nSHA-256: {hash}\nConsent: {consent}\nSigned UTC epoch: {ts}\nServer HMAC: {stored}\n");
  Ok(([(header::CONTENT_TYPE,"text/plain; charset=utf-8"),(header::CONTENT_DISPOSITION,"attachment; filename=novastaff-signature-receipt.txt")],text).into_response())
 }
@@ -137,13 +140,14 @@ pub async fn home(State(db):State<Db>,Extension(actor):Extension<Principal>)->Re
  for row in rows{let(id,doc,title,hash,state,expires)=row.map_err(err)?;if !eligible(&c,doc,&actor.0).map_err(err)?{continue}let pending=state=="Pending"&&expires>now();let display=if state=="Pending"&&!pending{"Expired"}else{&state};
  h.push_str(&format!("<section><h2>{}</h2><p>Request #{id} · {}</p><p>SHA-256: <code>{}</code></p>",escape(&title),escape(display),escape(&hash)));
  if pending||state=="Signed"{h.push_str(&format!("<p><a href='/signing/document?id={id}'>Download document</a></p>"));}
- if pending{h.push_str(&format!("<form method='post' action='/signing/accept'><input type='hidden' name='id' value='{id}'><label>Type your name <input name='typed_name' maxlength='200' required></label><label><input type='checkbox' name='consent' value='yes' required> I consent to electronic records and intend my typed name to sign this exact document.</label><label>Fresh authenticator code <input name='code' inputmode='numeric' maxlength='6' minlength='6' required autocomplete='one-time-code'></label><button>Sign document</button></form><form method='post' action='/signing/decline'><input type='hidden' name='id' value='{id}'><button>Decline</button></form>"));}
+ if pending&&enabled(){h.push_str(&format!("<form method='post' action='/signing/accept'><input type='hidden' name='id' value='{id}'><label>Type your name <input name='typed_name' maxlength='200' required></label><label><input type='checkbox' name='consent' value='yes' required> I consent to electronic records and intend my typed name to sign this exact document.</label><label>Fresh authenticator code <input name='code' inputmode='numeric' maxlength='6' minlength='6' required autocomplete='one-time-code'></label><button>Sign document</button></form><form method='post' action='/signing/decline'><input type='hidden' name='id' value='{id}'><button>Decline</button></form>"));}
  if state=="Signed"{h.push_str(&format!("<a href='/signing/receipt?id={id}'>Download receipt</a>"));}
  h.push_str("</section>");}
  h.push_str("</body></html>");Ok(Html(h))
 }
 pub fn render(c:&Connection,h:&mut String)->Result<(),Err>{
  h.push_str(r#"<section id="native-signatures" class="workspace"><h2>Native signature requests</h2><p>Assign an exact document to its linked candidate/worker or company portal account. Requests expire after seven days. Typed-name consent and a fresh authenticator code generate a separate integrity-sealed receipt. This does not modify the PDF or automatically execute a contract.</p><form method="post" action="/native-signature-issue"><label>Document ID <input name="document_id" type="number" min="1" required></label><label>Signer portal username <input name="signer" maxlength="64" required></label><button>Request signature</button></form><form method="post" action="/native-signature-revoke"><label>Pending request ID <input name="id" type="number" min="1" required></label><button>Revoke request</button></form><div class="tablewrap"><table><tr><th>Request</th><th>Document</th><th>Signer</th><th>State</th><th>Expires UTC</th><th>Receipt</th></tr>"#);
+ h.push_str(if enabled(){"<p>Native signing preview enabled.</p>"}else{"<p>Native signing preview disabled by server configuration.</p>"});
  let mut q=c.prepare("SELECT id,document_id,signer,CASE WHEN state='Pending' AND expires_at<=CAST(strftime('%s','now') AS INTEGER) THEN 'Expired' ELSE state END,datetime(expires_at,'unixepoch') FROM native_signature_requests ORDER BY id DESC LIMIT 200").map_err(err)?;
  let rows=q.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))).map_err(err)?;
  for row in rows{let(id,doc,user,state,expires)=row.map_err(err)?;h.push_str(&format!("<tr><td>{id}</td><td>{doc}</td><td>{}</td><td>{}</td><td>{}</td><td>",escape(&user),escape(&state),escape(&expires)));if state=="Signed"{h.push_str(&format!("<a href='/native-signature-receipt?id={id}'>Download</a>"));}h.push_str("</td></tr>");}
