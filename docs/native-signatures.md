@@ -1,0 +1,13 @@
+# Native electronic signing preview
+
+Disabled by default. Set NOVASTAFF_NATIVE_SIGNATURES=1 only after full build and authorized synthetic-data testing. Existing PDFs are not malware-scanned. Do not use this preview for production worker or contract records until document security, retention, consent and jurisdiction-specific legal requirements are independently reviewed.
+
+An administrator requests a signature for one vault document and a named portal username. Candidate documents are available only to the matching candidate/worker account; contract documents only to an assigned account for the linked company. The account must be enabled and have completed MFA enrollment. Assignment is never inferred from a supplied display name. Requests expire after seven days and pending requests can be revoked. The same document and signer cannot have simultaneous pending or signed requests.
+
+A signer opens Sign documents in their existing portal, downloads the exact PDF, and explicitly consents and types their name or declines. Signing requires a fresh six-digit authenticator code; a code used at login cannot be reused. Wait until the next code is available. Step-up attempts are limited to five per 15-minute UTC window per account. The original file hash is checked against the request before signing and when downloading.
+
+A successful signing transaction records the request, authenticated username, typed name, SHA-256, consent text/version, timestamp and server HMAC. Both the signer and administrator can download a separate text evidence receipt; the original PDF is unchanged. The server verifies the seal and file hash before exporting evidence. Database triggers reject receipt update/deletion and changes/deletion to signed documents through the normal database connection. Backup the master credential securely: rotating or losing it prevents verification of older receipts with this preview implementation. Database administrators who can remove triggers and access the master are not excluded by this design.
+
+This is typed-name electronic assent with application-side integrity evidence, not a certificate-based PDF digital signature, qualified electronic signature, independent identity verification, external timestamp authority or legal enforceability certification. No contract status, hiring decision, or payment is automatically changed. There is no multi-signer envelope or signed-PDF rendering in this initial version.
+
+Before enabling, test the compiled app with separate candidate and company accounts, MFA and wrong-user access, expired/revoked requests, document corruption, concurrent signing attempts, receipt integrity and backup/restore. Use synthetic PDFs only.
