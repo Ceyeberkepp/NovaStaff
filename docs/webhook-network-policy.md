@@ -1,0 +1,11 @@
+# Webhook network policy
+
+The validator rejects private, loopback, link-local, shared, documentation, multicast and selected special-purpose ranges. Mixed safe/unsafe DNS answers are rejected completely; only port 443 is accepted.
+
+The single-use HTTPS transport is compiled but not invoked by any route or background worker. It revalidates the URL, resolves the absolute DNS hostname with a five-second wait and eight concurrent blocking lookup slots, rejects more than 32 returned addresses, and pins one validated address through a resolver with no fallback. A fresh HTTP client preserves the original hostname for TLS verification, requires HTTPS and TLS 1.2 or higher, disables redirects, proxies, connection reuse and library-level retries, and times out requests after 15 seconds. It does not read or log response bodies.
+
+Before DNS, an eventual worker must check endpoint ownership and tenant authorization. Immediately before dispatch the caller must also revalidate the reservation, destination revision, secret version and deployment egress policy. An authorization callback is mandatory but not a replacement for those database checks. The payload size is bounded by the existing signing helper. A plan expires after 30 seconds and can be used once. The OS resolver can continue after the wait times out; its slot is retained until completion.
+
+Wire headers: X-NovaStaff-Delivery, X-NovaStaff-Timestamp and X-NovaStaff-Signature. The original signing algorithm and stable queue ID are used. A 2xx response is delivered; redirects and most 4xx statuses are permanent failures. 408, 429, 5xx and transport errors are uncertain, not automatically retried. This conservative choice avoids resending a possibly processed event until receiver deduplication exists. A caller must persist outcomes and reconcile expired reservations.
+
+Independent firewall egress controls are still mandatory, including protection against organization-specific internal routes using publicly allocated addresses. No production delivery or candidate data transmission is enabled. Test the complete build and mocked transport behavior before activating a worker. Generate and commit a Cargo.lock for reproducible builds.

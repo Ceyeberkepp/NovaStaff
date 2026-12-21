@@ -1,0 +1,342 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "NovaStaff Broker API",
+    "version": "1.0.0",
+    "description": "Company-scoped machine integration. Requires administrator-issued credential and HTTPS. Disabled by default."
+  },
+  "servers": [
+    {
+      "url": "/"
+    }
+  ],
+  "security": [
+    {
+      "BearerToken": []
+    }
+  ],
+  "paths": {
+    "/api/v1/broker/jobs": {
+      "get": {
+        "operationId": "listJobs",
+        "summary": "List company jobs",
+        "description": "Requires jobs:read. Includes unpublished internal jobs. Use next_after cursor.",
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0,
+              "default": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page of jobs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "401": {
+            "description": "Invalid or expired credential"
+          },
+          "403": {
+            "description": "Scope denied"
+          },
+          "429": {
+            "description": "Rate or concurrency limit exceeded"
+          },
+          "503": {
+            "description": "API disabled or service unavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/broker/requests": {
+      "post": {
+        "operationId": "submitRequest",
+        "summary": "Stage a staffing request",
+        "description": "Requires requests:write. Same reference and content is idempotent. Body limit 8192 bytes; text limits measured in UTF-8 bytes.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Intake"
+              },
+              "example": {
+                "external_ref": "REQ-101",
+                "title": "Field technician",
+                "state": "GA",
+                "model": "W-2",
+                "openings": 2,
+                "description": "Synthetic staffing requirements"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Existing receipt",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Receipt"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Created receipt",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Receipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "401": {
+            "description": "Invalid or expired credential"
+          },
+          "403": {
+            "description": "Scope denied"
+          },
+          "409": {
+            "description": "External reference conflict"
+          },
+          "413": {
+            "description": "Body too large"
+          },
+          "415": {
+            "description": "Unsupported media type"
+          },
+          "422": {
+            "description": "Invalid JSON content"
+          },
+          "429": {
+            "description": "Rate or concurrency limit exceeded"
+          },
+          "503": {
+            "description": "API disabled or service unavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/broker/requests/{id}": {
+      "get": {
+        "operationId": "getRequestStatus",
+        "summary": "Get company request status",
+        "description": "Requires requests:write.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Receipt",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Receipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "401": {
+            "description": "Invalid or expired credential"
+          },
+          "403": {
+            "description": "Scope denied"
+          },
+          "404": {
+            "description": "Request not found"
+          },
+          "429": {
+            "description": "Rate or concurrency limit exceeded"
+          },
+          "503": {
+            "description": "API disabled or service unavailable"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "BearerToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "NovaStaff opaque token"
+      }
+    },
+    "schemas": {
+      "Job": {
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "state",
+          "model"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "title": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "GA",
+              "TN",
+              "AL",
+              "FL"
+            ]
+          },
+          "model": {
+            "type": "string",
+            "enum": [
+              "W-2",
+              "1099",
+              "C2C",
+              "Direct hire"
+            ]
+          }
+        }
+      },
+      "JobPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_after"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "maxItems": 50,
+            "items": {
+              "$ref": "#/components/schemas/Job"
+            }
+          },
+          "next_after": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
+          }
+        }
+      },
+      "Intake": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "external_ref",
+          "title",
+          "state",
+          "model",
+          "openings",
+          "description"
+        ],
+        "properties": {
+          "external_ref": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100,
+            "pattern": "^[A-Za-z0-9_.-]+$"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "GA",
+              "TN",
+              "AL",
+              "FL"
+            ]
+          },
+          "model": {
+            "type": "string",
+            "enum": [
+              "W-2",
+              "1099",
+              "C2C",
+              "Direct hire"
+            ]
+          },
+          "openings": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10000
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000,
+            "description": "Requirements only; do not send personal worker information."
+          }
+        }
+      },
+      "Receipt": {
+        "type": "object",
+        "required": [
+          "id",
+          "external_ref",
+          "status",
+          "job_id"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "external_ref": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "Submitted",
+              "Under review",
+              "Accepted",
+              "Declined"
+            ]
+          },
+          "job_id": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
+          }
+        }
+      }
+    }
+  }
+}
