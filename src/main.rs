@@ -33,6 +33,7 @@ mod certification_register;
 mod recruitment_history;
 mod contract_templates;
 mod contract_renewals;
+mod backup_status;
 use axum::{extract::{State,Form},response::{Html,Redirect},routing::{get,post},Router,Extension,http::StatusCode};
 use rusqlite::{Connection,params};
 use serde::Deserialize;
@@ -185,7 +186,7 @@ async fn home(State(db):State<Db>)->Result<Html<String>,Err>{
  admin_settings::render(&c,&mut h)?;
  groups::render(&c,&mut h)?;identity::render(&c,&mut h)?;portal::render(&c,&mut h)?;company_portal::render(&c,&mut h)?;interviews::admin(&c,&mut h)?;email::render(&c,&mut h)?;integration_events::render(&c,&mut h)?;webhook_subscriptions::render(&c,&mut h)?;broker_api::render(&c,&mut h)?;
  documents::render(&c,&mut h)?;native_signatures::render(&c,&mut h)?;
- system_health::render(&c,&mut h)?;
+ system_health::render(&c,&mut h)?;backup_status::render(&mut h)?;
  certification_register::render(&c,&mut h)?;recruitment_history::render(&c,&mut h)?;
  contract_templates::render(&c,&mut h)?;contract_renewals::render(&c,&mut h)?;
  h.push_str(r##"</main></div><script>
