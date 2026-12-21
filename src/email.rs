@@ -26,7 +26,7 @@ pub fn render(c:&Connection,h:&mut String)->Result<(),Err>{
  h.push_str(&crate::rows(c,"SELECT username,address,CASE enabled WHEN 1 THEN 'Enabled' ELSE 'Disabled' END FROM email_recipients ORDER BY username").map_err(err)?.join(""));
  h.push_str("</tbody></table><h2>Delivery history</h2><table><thead><tr><th>ID</th><th>Account</th><th>Status</th><th>Attempts</th><th>Updated UTC</th></tr></thead><tbody>");
  h.push_str(&crate::rows(c,"SELECT CAST(id AS TEXT),username,status,CAST(attempts AS TEXT),updated_at FROM email_outbox ORDER BY id DESC LIMIT 100").map_err(err)?.join(""));
- h.push_str("</tbody></table></section>");Ok(())
+ h.push_str("</tbody></table>");h.push_str(if config().is_some(){"<p>SMTP configuration: enabled and parsed. Delivery connectivity is not verified.</p>"}else{"<p>SMTP configuration: disabled or invalid. No new delivery worker will start until configured and restarted.</p>"});h.push_str("</section>");Ok(())
 }
 
 struct SmtpConfig{transport:lettre::SmtpTransport,from:lettre::message::Mailbox}
@@ -55,7 +55,7 @@ fn deliver_one(db:&Db,smtp:&SmtpConfig)->rusqlite::Result<bool>{
  if let Some((id,_))=&row{tx.execute("UPDATE email_outbox SET status='Sending',attempts=attempts+1,updated_at=CURRENT_TIMESTAMP WHERE id=?1",params![id])?;}
  tx.commit()?;row};
  let Some((id,address))=item else{return Ok(false)};
- let message=address.parse::<lettre::message::Mailbox>().ok().and_then(|to|lettre::Message::builder().from(smtp.from.clone()).to(to).subject("NovaStaff | New portal activity").body("There is a new update in your NovaStaff account. Sign in using your usual trusted portal address to review it. This automated message contains no staffing or financial details.".to_string()).ok());
+ let message=address.parse::<lettre::message::Mailbox>().ok().and_then(|to|lettre::Message::builder().from(smtp.from.clone()).to(to).subject("NovaStaff | New portal activity").multipart(lettre::message::MultiPart::alternative_plain_html(PLAIN.to_string(),HTML.to_string())).ok());
  let sent=message.map(|m|smtp.transport.send(&m).is_ok()).unwrap_or(false);
  let c=db.lock().map_err(|_|rusqlite::Error::InvalidQuery)?;
  c.execute("UPDATE email_outbox SET status=?1,updated_at=CURRENT_TIMESTAMP WHERE id=?2 AND status='Sending'",params![if sent{"Sent"}else{"Failed"},id])?;
@@ -68,3 +68,7 @@ pub fn start(db:Db){
  loop{match deliver_one(&db,&smtp){Ok(true)=>std::thread::sleep(std::time::Duration::from_secs(2)),_=>std::thread::sleep(std::time::Duration::from_secs(15))}}
  });
 }
+
+const PLAIN:&str="NovaStaff\n\nYou have a new portal notification.\nSign in using your usual trusted portal address to review it.\nThis automated message contains no staffing or financial details. Never send your password by email.";
+const HTML:&str=r#"<!doctype html><html lang="en"><body style="margin:0;background:#eef2f6;font-family:Arial,sans-serif;color:#182536"><table role="presentation" width="100%" cellspacing="0" cellpadding="24"><tr><td align="center"><table role="presentation" width="100%" style="max-width:580px;background:white;border-radius:12px" cellspacing="0" cellpadding="24"><tr><td style="background:#182536;color:white;font-size:24px;font-weight:bold">Nova<span style="color:#5ed1c6">Staff</span></td></tr><tr><td><p style="color:#176d69;font-weight:bold">ACCOUNT ACTIVITY</p><h1 style="font-size:24px">You have a new notification</h1><p>Sign in using your usual trusted NovaStaff portal address to review your update.</p><p style="font-size:13px;color:#566579">This automated message contains no staffing or financial details. Never send your password by email.</p></td></tr></table></td></tr></table></body></html>"#;
+#[cfg(test)]mod tests{use super::*;#[test]fn template_privacy(){assert!(PLAIN.contains("NovaStaff"));assert!(HTML.contains("Nova"));assert!(!HTML.contains("http://"));assert!(!HTML.contains("https://"));}}
