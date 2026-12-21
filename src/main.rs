@@ -28,6 +28,7 @@ mod identity;
 mod groups;
 mod mfa;
 mod documents;
+mod system_health;
 use axum::{extract::{State,Form},response::{Html,Redirect},routing::{get,post},Router,Extension,http::StatusCode};
 use rusqlite::{Connection,params};
 use serde::Deserialize;
@@ -180,6 +181,7 @@ async fn home(State(db):State<Db>)->Result<Html<String>,Err>{
  admin_settings::render(&c,&mut h)?;
  groups::render(&c,&mut h)?;identity::render(&c,&mut h)?;portal::render(&c,&mut h)?;company_portal::render(&c,&mut h)?;interviews::admin(&c,&mut h)?;email::render(&c,&mut h)?;integration_events::render(&c,&mut h)?;webhook_subscriptions::render(&c,&mut h)?;broker_api::render(&c,&mut h)?;
  documents::render(&c,&mut h)?;native_signatures::render(&c,&mut h)?;
+ system_health::render(&c,&mut h)?;
  h.push_str(r##"</main></div><script>
 function view(){
  const requested=location.hash.slice(1)||'dashboard';
@@ -389,6 +391,7 @@ async fn staffreset(State(db):State<Db>,Extension(actor):Extension<admin_setting
  Ok(Redirect::to("/#administration"))
 }
 #[tokio::main]async fn main()->Result<(),Box<dyn std::error::Error>>{
+ system_health::init();
  let mut c=Connection::open("novastaff.db")?;init(&c)?;documents::init(&c)?;mfa::init(&c)?;groups::init(&c)?;identity::init(&c)?;portal::init(&c)?;company_portal::init(&c)?;interviews::init(&c)?;notifications::init(&c)?;email::init(&c)?;integration_events::init(&c)?;webhook_subscriptions::init(&c)?;webhook_vault::init(&c)?;webhook_retries::init(&c)?;webhook_destinations::init(&c)?;webhook_reservations::init(&c)?;webhook_worker::init(&c)?;broker_api::init(&c)?;native_signatures::init(&c)?;native_payroll::init(&c)?;contractor_payables::init(&c)?;fica_preview::init(&c)?;market_compliance::init(&c)?;w2_payment_register::init(&c)?;general_ledger::init(&c)?;broker_billing::init(&c)?;admin_settings::init(&c)?;
  let master=mfa::load_master()?;webhook_vault::configure(&master)?;native_signatures::configure(&master)?;
  mfa::migrate(&mut c,&master)?;
