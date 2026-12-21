@@ -1,10 +1,10 @@
-use axum::{extract::{State,Request,Form},http::{StatusCode,Method,HeaderMap,header},middleware::Next,response::{Response,IntoResponse,Redirect,Html}};
+use axum::{extract::{State,Request,Form},http::{StatusCode,Method,HeaderMap,header},middleware::Next,Extension,response::{Response,IntoResponse,Redirect,Html}};
 use rand::{RngCore,rngs::OsRng};
 use std::{collections::HashMap,sync::{Arc,Mutex},time::{Instant,Duration}};
 use serde::Deserialize;
 #[derive(Clone)]
 pub struct Auth{hash:Arc<String>,sessions:Arc<Mutex<HashMap<String,Session>>>,attempts:Arc<Mutex<Vec<Instant>>>,db:crate::Db,master:Arc<[u8;32]>,enrollment:Arc<Mutex<HashMap<String,([u8;20],Instant)>>>,challenges:Arc<Mutex<HashMap<String,Challenge>>>}
-#[derive(Clone)]struct Session{username:String,until:Instant,credential_version:String,mfa_enabled:bool}
+#[derive(Clone)]struct Session{username:String,until:Instant,credential_version:String,mfa_enabled:bool,public_id:String,created:Instant,last_seen:Instant}
 
 #[derive(Clone)]struct Challenge{username:String,credential_version:String,until:Instant,attempts:u8}
 
@@ -61,7 +61,8 @@ pub async fn guard(State(a):State<Auth>,mut req:Request,next:Next)->Response{
  if method==Method::POST&&!same_origin(req.headers()){return finish(StatusCode::FORBIDDEN.into_response())}
  let public=matches!(path,"/login"|"/assets/brand/icon.svg"|"/assets/brand/logo-light.svg"|"/assets/brand/logo-dark.svg"|"/favicon.ico");
  let session=token(req.headers()).and_then(|t|{let mut sessions=a.sessions.lock().unwrap();sessions.retain(|_,s|s.until>Instant::now());sessions.get(&t).cloned()});
- let role=session.as_ref().and_then(|s|if s.username=="admin"{Some("Administrator".to_string())}else{a.db.lock().ok()?.query_row("SELECT role FROM staff_users WHERE username=?1 AND enabled=1 AND password_hash=?2 AND (EXISTS(SELECT 1 FROM staff_mfa WHERE username=?1))=?3",rusqlite::params![s.username,s.credential_version,s.mfa_enabled],|r|r.get::<_,String>(0)).ok()});
+ let role=session.as_ref().and_then(|s|a.db.lock().ok().and_then(|c|session_role(&c,s)));
+ if !public&&role.is_some(){if let Some(t)=token(req.headers()){if let Some(s)=a.sessions.lock().unwrap().get_mut(&t){s.last_seen=Instant::now();}}}
  let authorized=role.is_some();
  if !public&&authorized&&path!="/mfa"&&path!="/logout"{
   let must=session.as_ref().map(|s|s.username!="admin"&&a.db.lock().map(|c|c.query_row("SELECT EXISTS(SELECT 1 FROM mfa_reenroll WHERE username=?1)",[&s.username],|r|r.get::<_,bool>(0)).unwrap_or(true)).unwrap_or(true)).unwrap_or(false);
@@ -86,6 +87,46 @@ pub async fn guard(State(a):State<Auth>,mut req:Request,next:Next)->Response{
  if !public&&role.as_deref()==Some("Administrator"){if let Some(actor)=session{req.extensions_mut().insert(crate::admin_settings::AdminActor(actor.username));}}
  finish(next.run(req).await)
 }
+fn session_role(c:&rusqlite::Connection,s:&Session)->Option<String>{
+ if s.username=="admin"{return Some("Administrator".into())}
+ c.query_row("SELECT role FROM staff_users WHERE username=?1 AND enabled=1 AND password_hash=?2 AND (EXISTS(SELECT 1 FROM staff_mfa WHERE username=?1))=?3",rusqlite::params![s.username,s.credential_version,s.mfa_enabled],|r|r.get::<_,String>(0)).ok()
+}
+fn may_revoke(actor:&Session,target:&Session,role:&str)->bool{
+ actor.username=="admin"||actor.username==target.username||(target.username!="admin"&&role!="Administrator")
+}
+pub async fn admin_sessions(State(a):State<Auth>,Extension(actor):Extension<crate::admin_settings::AdminActor>,headers:HeaderMap)->Response{
+ let Some(current)=token(&headers) else{return StatusCode::UNAUTHORIZED.into_response()};
+ let mut sessions=a.sessions.lock().unwrap();let now=Instant::now();sessions.retain(|_,v|v.until>now);
+ let Some(me)=sessions.get(&current) else{return StatusCode::UNAUTHORIZED.into_response()};
+ if me.username!=actor.0{return StatusCode::FORBIDDEN.into_response()}
+ let c=match a.db.lock(){Ok(c)=>c,Err(_)=>return StatusCode::SERVICE_UNAVAILABLE.into_response()};
+ if session_role(&c,me).as_deref()!=Some("Administrator"){return StatusCode::FORBIDDEN.into_response()}
+ let mut items:Vec<_>=sessions.iter().filter_map(|(key,s)|session_role(&c,s).map(|r|(key,s,r))).collect();
+ items.sort_by_key(|(_,s,_)|std::cmp::Reverse(s.last_seen));
+ let mut h=String::from(r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Active sessions | NovaStaff</title><style>*{box-sizing:border-box}body{margin:0;background:#f6f8fb;color:#182e45;font:14px/1.5 system-ui}header{background:white;border-bottom:1px solid #dbe3ed;padding:14px 24px;display:flex;justify-content:space-between;align-items:center;gap:16px}header img{width:184px;max-width:55vw}main{max-width:1150px;margin:auto;padding:28px 18px}section{background:white;border:1px solid #dbe3ed;border-radius:10px;padding:20px}h1{font-size:28px;margin:0 0 10px}p{color:#56697d}a{color:#1e4f80}.tablewrap{overflow:auto}table{border-collapse:collapse;width:100%;white-space:nowrap}th,td{padding:12px;text-align:left;border-bottom:1px solid #dbe3ed}th{background:#f5f7fa;color:#56697d;font-size:12px}button{background:#27639b;color:white;border:0;border-radius:7px;padding:9px 12px;font:inherit;cursor:pointer}button:focus-visible,a:focus-visible{outline:3px solid #86abd2;outline-offset:2px}.current{color:#14675f;font-weight:600}</style></head><body><header><img src="/assets/brand/logo-light.svg" alt="NovaStaff"><a href="/#admin-center">Back to administration</a></header><main><h1>Active sessions</h1><p>View signed-in accounts and end individual sessions. The current session cannot be ended here; use Sign out. Sessions are stored in memory and disappear when the service restarts.</p><section><div class="tablewrap"><table><thead><tr><th>Account</th><th>Role</th><th>MFA</th><th>Started (min ago)</th><th>Last activity (min ago)</th><th>Expires (min)</th><th>Action</th></tr></thead><tbody>"#);
+ for (key,s,role) in items{
+  let action=if key==&current{"<span class='current'>Current session</span>".into()}else if may_revoke(me,s,&role){format!("<form method='post' action='/admin-sessions/revoke'><input type='hidden' name='session_id' value='{}'><button>End session</button></form>",s.public_id)}else{"Protected administrator".into()};
+  h.push_str(&format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{action}</td></tr>",crate::escape(&s.username),crate::escape(&role),if s.mfa_enabled{"Verified"}else{"Not enabled"},now.saturating_duration_since(s.created).as_secs()/60,now.saturating_duration_since(s.last_seen).as_secs()/60,s.until.saturating_duration_since(now).as_secs().div_ceil(60)));
+ }
+ h.push_str("</tbody></table></div></section></main></body></html>");Html(h).into_response()
+}
+#[derive(Deserialize)]pub struct RevokeSession{session_id:String}
+pub async fn revoke_session(State(a):State<Auth>,Extension(actor):Extension<crate::admin_settings::AdminActor>,headers:HeaderMap,Form(f):Form<RevokeSession>)->Response{
+ if f.session_id.len()!=64||!f.session_id.bytes().all(|b|b.is_ascii_hexdigit()){return StatusCode::BAD_REQUEST.into_response()}
+ let Some(current)=token(&headers) else{return StatusCode::UNAUTHORIZED.into_response()};
+ let mut sessions=a.sessions.lock().unwrap();sessions.retain(|_,v|v.until>Instant::now());
+ let Some(me)=sessions.get(&current) else{return StatusCode::UNAUTHORIZED.into_response()};
+ if me.username!=actor.0{return StatusCode::FORBIDDEN.into_response()}
+ let Some((key,target))=sessions.iter().find(|(_,s)|s.public_id==f.session_id) else{return StatusCode::NOT_FOUND.into_response()};
+ if key==&current{return (StatusCode::BAD_REQUEST,"Use Sign out for your current session").into_response()}
+ let c=match a.db.lock(){Ok(c)=>c,Err(_)=>return StatusCode::SERVICE_UNAVAILABLE.into_response()};
+ if session_role(&c,me).as_deref()!=Some("Administrator"){return StatusCode::FORBIDDEN.into_response()}
+ let Some(role)=session_role(&c,target) else{return StatusCode::NOT_FOUND.into_response()};
+ if !may_revoke(me,target,&role){return StatusCode::FORBIDDEN.into_response()}
+ if crate::admin_settings::record(&c,&actor,"Ended active session",&target.username).is_err(){return StatusCode::SERVICE_UNAVAILABLE.into_response()}
+ let key=key.clone();sessions.remove(&key);
+ Redirect::to("/admin-sessions").into_response()
+}
 pub async fn login_page(State(a):State<Auth>,headers:HeaderMap)->Response{
  let pending=cookie_token(&headers,CHALLENGE_COOKIE).and_then(|t|{let mut c=a.challenges.lock().ok()?;c.retain(|_,v|v.until>Instant::now());c.get(&t).cloned()}).is_some();
  login_screen("",pending)
@@ -93,7 +134,8 @@ pub async fn login_page(State(a):State<Auth>,headers:HeaderMap)->Response{
 #[derive(Deserialize)]pub struct Login{#[serde(default)] step:String,#[serde(default)] username:String,#[serde(default)] password:String,#[serde(default)] code:String}
 fn session_response(a:&Auth,headers:&HeaderMap,username:String,credential_version:String,mfa_enabled:bool)->Response{
  let Some(t)=random_token() else{return StatusCode::SERVICE_UNAVAILABLE.into_response()};
- {let mut sessions=a.sessions.lock().unwrap();sessions.retain(|_,s|s.until>Instant::now());if let Some(old)=token(headers){sessions.remove(&old);}if sessions.len()>=1024{return StatusCode::SERVICE_UNAVAILABLE.into_response()}sessions.insert(t.clone(),Session{username,until:Instant::now()+TTL,credential_version,mfa_enabled});}
+ let Some(public_id)=random_token() else{return StatusCode::SERVICE_UNAVAILABLE.into_response()};
+ {let mut sessions=a.sessions.lock().unwrap();sessions.retain(|_,s|s.until>Instant::now());if let Some(old)=token(headers){sessions.remove(&old);}if sessions.len()>=1024{return StatusCode::SERVICE_UNAVAILABLE.into_response()}sessions.insert(t.clone(),Session{username,until:Instant::now()+TTL,credential_version,mfa_enabled,public_id,created:Instant::now(),last_seen:Instant::now()});}
  let mut r=Redirect::to("/").into_response();set_cookie(&mut r,COOKIE,&t,28800);set_cookie(&mut r,CHALLENGE_COOKIE,"",0);r
 }
 fn restart_login(a:&Auth,headers:&HeaderMap,message:&str)->Response{
@@ -254,6 +296,7 @@ mod staged_login_tests {
   let mut c=Connection::open_in_memory().unwrap();
   crate::init(&c).unwrap();
   crate::mfa::init(&c).unwrap();
+  crate::admin_settings::init(&c).unwrap();
   crate::mfa::migrate(&mut c,&[3;32]).unwrap();
   let hash=bcrypt::hash("test-password-long",4).unwrap();
   for name in ["plain","protected"]{c.execute("INSERT INTO staff_users(username,password_hash,role) VALUES(?1,?2,'Administrator')",params![name,hash]).unwrap();}
@@ -316,4 +359,31 @@ mod staged_login_tests {
   let r=login(State(a.clone()),HeaderMap::new(),Form(verify("0123456789ABCDEF0123456789ABCDEF"))).await;
   assert!(body(r).await.contains("Sign in again"));assert!(a.sessions.lock().unwrap().is_empty());
  }
+ #[tokio::test] async fn session_revoke_audited_and_cookie_not_exposed(){
+  let a=auth();
+  let first=login(State(a.clone()),HeaderMap::new(),Form(password("admin"))).await;
+  let admin=cookie(&first,COOKIE);let admin_key=token(&admin).unwrap();
+  let other=login(State(a.clone()),HeaderMap::new(),Form(password("plain"))).await;
+  let staff=cookie(&other,COOKIE);let staff_key=token(&staff).unwrap();
+  let id=a.sessions.lock().unwrap()[&staff_key].public_id.clone();
+  let screen=body(admin_sessions(State(a.clone()),Extension(crate::admin_settings::AdminActor("admin".into())),admin.clone()).await).await;
+  assert!(screen.contains(&id));assert!(!screen.contains(&staff_key));assert!(!screen.contains(&admin_key));
+  let result=revoke_session(State(a.clone()),Extension(crate::admin_settings::AdminActor("admin".into())),admin,Form(RevokeSession{session_id:id})).await;
+  assert_eq!(result.status(),StatusCode::SEE_OTHER);assert!(!a.sessions.lock().unwrap().contains_key(&staff_key));
+  assert!(a.sessions.lock().unwrap().contains_key(&admin_key));
+  assert_eq!(a.db.lock().unwrap().query_row("SELECT count(*) FROM administration_audit WHERE action='Ended active session'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+ }
+ #[tokio::test] async fn named_admin_cannot_revoke_owner_or_current_session(){
+  let a=auth();
+  let owner=login(State(a.clone()),HeaderMap::new(),Form(password("admin"))).await;
+  let owner_key=token(&cookie(&owner,COOKIE)).unwrap();
+  let other=login(State(a.clone()),HeaderMap::new(),Form(password("plain"))).await;
+  let staff=cookie(&other,COOKIE);let staff_key=token(&staff).unwrap();
+  let owner_id=a.sessions.lock().unwrap()[&owner_key].public_id.clone();
+  let current_id=a.sessions.lock().unwrap()[&staff_key].public_id.clone();
+  assert_eq!(revoke_session(State(a.clone()),Extension(crate::admin_settings::AdminActor("plain".into())),staff.clone(),Form(RevokeSession{session_id:owner_id})).await.status(),StatusCode::FORBIDDEN);
+  assert_eq!(revoke_session(State(a.clone()),Extension(crate::admin_settings::AdminActor("plain".into())),staff,Form(RevokeSession{session_id:current_id})).await.status(),StatusCode::BAD_REQUEST);
+  assert_eq!(a.sessions.lock().unwrap().len(),2);
+ }
+
 }
