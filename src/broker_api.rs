@@ -31,7 +31,7 @@ pub fn init(c:&Connection)->rusqlite::Result<()>{
  CHECK(status IN ('Submitted','Under review','Accepted','Declined')),
  review_note TEXT NOT NULL DEFAULT '', job_id INTEGER UNIQUE REFERENCES jobs(id),
  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(company_id,external_ref));")?;
- developer::init(c)
+ developer::init(c)?;c.execute_batch("CREATE TABLE IF NOT EXISTS broker_api_scope_denials(day INTEGER NOT NULL,key_id INTEGER NOT NULL REFERENCES broker_api_keys(id),requested_scope TEXT NOT NULL CHECK(requested_scope IN ('jobs:read','requests:write')),denials INTEGER NOT NULL CHECK(denials>0),PRIMARY KEY(day,key_id,requested_scope));")
 }
 fn digest(token:&str)->Option<[u8;32]>{
  let rest=token.strip_prefix(PREFIX)?;
@@ -62,8 +62,14 @@ fn authenticate(c:&mut Connection,hash:&[u8;32],scope:&str,ts:i64)->Result<Princ
  let (window,used)=if current>minute{(current,0)}else{(minute,count)};
  if used>=LIMIT{return Err(fail(StatusCode::TOO_MANY_REQUESTS,"API rate limit exceeded"))}
  tx.execute("UPDATE broker_api_keys SET rate_minute=?2,rate_count=?3 WHERE id=?1",params![key,window,used+1]).map_err(|_|unavailable())?;
+ if stored!=scope{
+  let day=ts/86400;
+  tx.execute("INSERT INTO broker_api_scope_denials(day,key_id,requested_scope,denials) VALUES(?1,?2,?3,1) ON CONFLICT(day,key_id,requested_scope) DO UPDATE SET denials=denials+1",params![day,key,scope]).map_err(|_|unavailable())?;
+  tx.execute("DELETE FROM broker_api_scope_denials WHERE day<?1",params![day-29]).map_err(|_|unavailable())?;
+  tx.commit().map_err(|_|unavailable())?;return Err(fail(StatusCode::FORBIDDEN,"API scope denied"))
+ }
+ tx.execute("DELETE FROM broker_api_scope_denials WHERE day<?1",params![ts/86400-29]).map_err(|_|unavailable())?;
  tx.commit().map_err(|_|unavailable())?;
- if stored!=scope{return Err(fail(StatusCode::FORBIDDEN,"API scope denied"))}
  Ok(Principal{key,company})
 }
 fn auth(c:&mut Connection,h:&HeaderMap,scope:&str)->Result<Principal,ApiError>{
@@ -76,21 +82,22 @@ fn active(c:&Connection,p:&Principal,scope:&str)->Result<(),ApiError>{
  if ok{Ok(())}else{Err(denied())}
 }
 #[derive(Deserialize)]pub struct Issue{company_id:i64,label:String,scope:String}
-pub async fn issue(State(db):State<Db>,Form(f):Form<Issue>)->Result<Html<String>,Err>{
+pub async fn issue(State(db):State<Db>,Extension(actor):Extension<crate::admin_settings::AdminActor>,Form(f):Form<Issue>)->Result<Html<String>,Err>{
  if f.company_id<=0||!crate::valid(&f.label,100)||!matches!(f.scope.as_str(),"jobs:read"|"requests:write"){return Err(bad())}
  let mut bytes=[0u8;32];OsRng.try_fill_bytes(&mut bytes).map_err(|_|bad())?;
  let token=format!("{PREFIX}{}",bytes.iter().map(|b|format!("{b:02x}")).collect::<String>());
  let hash=digest(&token).ok_or_else(bad)?;let ts=now();
- let c=db.lock().map_err(|_|bad())?;
- c.execute("INSERT INTO broker_api_keys(company_id,label,digest,scope,issued_at,expires_at) VALUES(?1,?2,?3,?4,?5,?6)",params![f.company_id,f.label.trim(),&hash[..],f.scope,ts,ts+TTL]).map_err(err)?;
+ let mut c=db.lock().map_err(|_|bad())?;let tx=c.transaction().map_err(err)?;
+ tx.execute("INSERT INTO broker_api_keys(company_id,label,digest,scope,issued_at,expires_at) VALUES(?1,?2,?3,?4,?5,?6)",params![f.company_id,f.label.trim(),&hash[..],f.scope,ts,ts+TTL]).map_err(err)?;
+ let id=tx.last_insert_rowid();crate::admin_settings::record(&tx,&actor,"Issued broker API credential",&id.to_string()).map_err(err)?;tx.commit().map_err(err)?;
  // Existing administrator guard sets Cache-Control: no-store.
  Ok(Html(format!("<!doctype html><html><head><meta charset='utf-8'><title>NovaStaff API credential</title></head><body><h1>Copy the credential now</h1><p>Shown once. Expires in 90 days. Use only over HTTPS.</p><pre>{token}</pre><a href='/#broker-api'>Return</a></body></html>")))
 }
 #[derive(Deserialize)]pub struct Id{id:i64}
-pub async fn revoke(State(db):State<Db>,Form(f):Form<Id>)->Result<Redirect,Err>{
- let c=db.lock().map_err(|_|bad())?;
- if c.execute("UPDATE broker_api_keys SET revoked_at=?2 WHERE id=?1 AND revoked_at IS NULL",params![f.id,now()]).map_err(err)?!=1{return Err(bad())}
- Ok(Redirect::to("/#broker-api"))
+pub async fn revoke(State(db):State<Db>,Extension(actor):Extension<crate::admin_settings::AdminActor>,Form(f):Form<Id>)->Result<Redirect,Err>{
+ let mut c=db.lock().map_err(|_|bad())?;let tx=c.transaction().map_err(err)?;
+ if tx.execute("UPDATE broker_api_keys SET revoked_at=?2 WHERE id=?1 AND revoked_at IS NULL",params![f.id,now()]).map_err(err)?!=1{return Err(bad())}
+ crate::admin_settings::record(&tx,&actor,"Revoked broker API credential",&f.id.to_string()).map_err(err)?;tx.commit().map_err(err)?;Ok(Redirect::to("/#broker-api"))
 }
 
 #[derive(Deserialize)]pub struct Cursor{#[serde(default)] after:i64}
@@ -136,18 +143,18 @@ pub async fn request_status(State(db):State<Db>,Extension(p):Extension<Principal
 }
 
 #[derive(Deserialize)]pub struct Review{id:i64,status:String,note:String}
-pub async fn review(State(db):State<Db>,Form(f):Form<Review>)->Result<Redirect,Err>{
+pub async fn review(State(db):State<Db>,Extension(actor):Extension<crate::admin_settings::AdminActor>,Form(f):Form<Review>)->Result<Redirect,Err>{
  if !matches!(f.status.as_str(),"Under review"|"Accepted"|"Declined")||!crate::valid(&f.note,1000){return Err(bad())}
- let c=db.lock().map_err(|_|bad())?;
- if c.execute("UPDATE broker_api_requests SET status=?2,review_note=?3 WHERE id=?1 AND status IN ('Submitted','Under review') AND job_id IS NULL",params![f.id,f.status,f.note.trim()]).map_err(err)?!=1{return Err(bad())}
- Ok(Redirect::to("/#broker-api"))
+ let mut c=db.lock().map_err(|_|bad())?;let tx=c.transaction().map_err(err)?;
+ if tx.execute("UPDATE broker_api_requests SET status=?2,review_note=?3 WHERE id=?1 AND status IN ('Submitted','Under review') AND job_id IS NULL",params![f.id,f.status,f.note.trim()]).map_err(err)?!=1{return Err(bad())}
+ crate::admin_settings::record(&tx,&actor,"Reviewed broker API request",&f.id.to_string()).map_err(err)?;tx.commit().map_err(err)?;Ok(Redirect::to("/#broker-api"))
 }
-pub async fn convert(State(db):State<Db>,Form(f):Form<Id>)->Result<Redirect,Err>{
+pub async fn convert(State(db):State<Db>,Extension(actor):Extension<crate::admin_settings::AdminActor>,Form(f):Form<Id>)->Result<Redirect,Err>{
  let mut c=db.lock().map_err(|_|bad())?;let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(err)?;
  if tx.execute("INSERT INTO jobs(company_id,title,state,model) SELECT company_id,title,state,model FROM broker_api_requests WHERE id=?1 AND status='Accepted' AND job_id IS NULL",params![f.id]).map_err(err)?!=1{return Err(bad())}
  let job_id=tx.last_insert_rowid();
  if tx.execute("UPDATE broker_api_requests SET job_id=?2 WHERE id=?1 AND job_id IS NULL",params![f.id,job_id]).map_err(err)?!=1{return Err(bad())}
- tx.commit().map_err(err)?;Ok(Redirect::to("/#broker-api"))
+ crate::admin_settings::record(&tx,&actor,"Converted broker API request",&f.id.to_string()).map_err(err)?;tx.commit().map_err(err)?;Ok(Redirect::to("/#broker-api"))
 }
 
 async fn security(State(db):State<Db>,mut req:Request,next:Next)->Response{
@@ -184,6 +191,8 @@ pub fn render(c:&Connection,h:&mut String)->Result<(),Err>{
  h.push_str(r#"<section id="broker-api" class="workspace"><h2>Native broker API</h2><p>Issue company-bound machine credentials. Tokens expire after 90 days, are shown once and are revocable. Each scope is separate.</p><form method="post" action="/broker-api-issue"><label>Company ID <input type="number" min="1" name="company_id" required></label><label>Credential label <input name="label" maxlength="100" required></label><label>Scope <select name="scope"><option value="jobs:read">Read company jobs</option><option value="requests:write">Submit and track requests</option></select></label><button>Issue API credential</button></form><form method="post" action="/broker-api-revoke"><label>Credential ID <input name="id" type="number" min="1" required></label><button>Revoke API credential</button></form><div class="tablewrap"><table><tr><th>ID</th><th>Company</th><th>Label</th><th>Scope</th><th>Status</th><th>Expires UTC</th></tr>"#);
  h.push_str(if enabled(){"<caption>Server API enabled</caption>"}else{"<caption>Server API disabled</caption>"});
  h.push_str(&crate::rows(c,"SELECT CAST(k.id AS TEXT),c.name,k.label,k.scope,CASE WHEN revoked_at IS NOT NULL THEN 'Revoked' WHEN expires_at<=CAST(strftime('%s','now') AS INTEGER) THEN 'Expired' ELSE 'Active' END,datetime(expires_at,'unixepoch') FROM broker_api_keys k JOIN companies c ON c.id=k.company_id ORDER BY k.id DESC LIMIT 200").map_err(err)?.join(""));
+ h.push_str("</table></div><h3>Credential scope denials</h3><p>Authenticated credentials used for the wrong scope, grouped by UTC day. Last 30 days; invalid tokens and quota denials are not stored.</p><div class='tablewrap'><table><tr><th>UTC day</th><th>Credential ID</th><th>Requested scope</th><th>Denials</th></tr>");
+ h.push_str(&crate::rows(c,"SELECT date(day*86400,'unixepoch'),CAST(key_id AS TEXT),requested_scope,CAST(denials AS TEXT) FROM broker_api_scope_denials WHERE day BETWEEN CAST(strftime('%s','now') AS INTEGER)/86400-29 AND CAST(strftime('%s','now') AS INTEGER)/86400 ORDER BY day DESC,key_id LIMIT 300").map_err(err)?.join(""));
  h.push_str(r#"</table></div><h3>Incoming API staffing requests</h3><p>Review and explicitly convert accepted requests to internal jobs. No automatic hiring or publication.</p><form method="post" action="/broker-api-review"><label>Request ID <input name="id" type="number" min="1" required></label><label>Status <select name="status"><option>Under review</option><option>Accepted</option><option>Declined</option></select></label><label>Review note <input name="note" maxlength="1000" required></label><button>Save review</button></form><form method="post" action="/broker-api-convert"><label>Accepted request ID <input name="id" type="number" min="1" required></label><button>Create internal job</button></form><div class="tablewrap"><table><tr><th>ID</th><th>Company</th><th>External reference</th><th>Title</th><th>State / model</th><th>Openings</th><th>Requirements</th><th>Status</th><th>Review note</th><th>Job</th></tr>"#);
  h.push_str(&crate::rows(c,"SELECT CAST(r.id AS TEXT),c.name,r.external_ref,r.title,r.state||' / '||r.model,CAST(r.openings AS TEXT),r.description,r.status,r.review_note,COALESCE(CAST(r.job_id AS TEXT),'') FROM broker_api_requests r JOIN companies c ON c.id=r.company_id ORDER BY r.id DESC LIMIT 200").map_err(err)?.join(""));
  h.push_str("</table></div></section>");developer::render_admin(c,h)
@@ -199,6 +208,7 @@ pub fn render(c:&Connection,h:&mut String)->Result<(),Err>{
  let mut c=db();let hash=digest(&format!("ns1_{}","a".repeat(64))).unwrap();
  c.execute("INSERT INTO broker_api_keys(id,company_id,label,digest,scope,issued_at,expires_at) VALUES(1,1,'Test',?1,'jobs:read',1,5000)",params![&hash[..]]).unwrap();
  assert!(matches!(authenticate(&mut c,&hash,"requests:write",100),Err((StatusCode::FORBIDDEN,_))));
+ assert_eq!(c.query_row("SELECT denials FROM broker_api_scope_denials WHERE key_id=1",[],|r|r.get::<_,i64>(0)).unwrap(),1);
  for _ in 0..59{assert!(authenticate(&mut c,&hash,"jobs:read",100).is_ok())}
  assert!(matches!(authenticate(&mut c,&hash,"jobs:read",100),Err((StatusCode::TOO_MANY_REQUESTS,_))));
  assert!(authenticate(&mut c,&hash,"jobs:read",120).is_ok());
