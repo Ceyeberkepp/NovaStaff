@@ -8,7 +8,7 @@ for script in scripts/*.sh; do
     bash -n "$script"
 done
 echo "Running backup regression tests"
-python3 - <<'PY'
+python3 -B - <<'PY'
 import sys
 import unittest
 suite = unittest.defaultTestLoader.discover("tests", pattern="test_*.py")
