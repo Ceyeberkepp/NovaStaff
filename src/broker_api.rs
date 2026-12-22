@@ -119,7 +119,7 @@ fn submit(c:&mut Connection,p:&Principal,f:&Intake)->Result<(StatusCode,Receipt)
  let tx=c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|_|unavailable())?;
  let n=tx.execute("INSERT INTO broker_api_requests(company_id,key_id,external_ref,title,state,model,openings,description)
  VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(company_id,external_ref) DO NOTHING",
- params![p.company,p.key,f.external_ref,f.title.trim(),f.state,f.model,f.openings,f.description.trim()]).map_err(|_|unavailable())?;
+ params![p.company,p.key,f.external_ref,f.title.trim(),f.state,f.model,f.openings,f.description.trim()]).map_err(|e|match e{rusqlite::Error::SqliteFailure(_,Some(ref message)) if message=="Reference already exists in manual intake"=>fail(StatusCode::CONFLICT,"External reference already used by manual intake"),_=>unavailable()})?;
  let (id,title,state,model,openings,description,status,job_id)=tx.query_row("SELECT id,title,state,model,openings,description,status,job_id FROM broker_api_requests WHERE company_id=?1 AND external_ref=?2",params![p.company,f.external_ref],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,Option<i64>>(7)?))).map_err(|_|unavailable())?;
  if title!=f.title.trim()||state!=f.state||model!=f.model||openings!=f.openings||description!=f.description.trim(){return Err(fail(StatusCode::CONFLICT,"External reference already used for different request"))}
  tx.commit().map_err(|_|unavailable())?;
