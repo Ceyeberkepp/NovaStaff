@@ -1,4 +1,4 @@
-name: Rust CI
+name: NovaStaff CI
 on:
   push:
   pull_request:
@@ -10,5 +10,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup default stable
-      - run: cargo test
-      - run: cargo build --release
+      - run: bash scripts/verify-release.sh
