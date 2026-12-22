@@ -1,0 +1,16 @@
+[Unit]
+Description=NovaStaff verified local database backup
+After=novastaff.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+ExecStart=/usr/bin/python3 /usr/local/lib/novastaff/backup.py create
+TimeoutStartSec=30min
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/backups/novastaff /var/lib/novastaff-backup-status /run/lock /var/lib/novastaff

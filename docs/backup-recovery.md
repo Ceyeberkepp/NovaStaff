@@ -21,3 +21,18 @@ verify representative records, document access and login. Do not reuse old
 WAL/SHM files. Live recovery requires a separate maintenance plan, rollback
 checkpoint and reconciliation of external delivery/payment effects. Never
 restore a database merely because the timestamp in the dashboard is recent.
+
+## Optional daily systemd scheduling
+
+On a supported systemd LXC with Python 3.11+, run
+`bash scripts/install-backup-timer.sh` as root from a reviewed checkout.
+This installs and verifies the units but does not enable the timer. Test the
+service with `systemctl start novastaff-backup.service`, review
+`journalctl -u novastaff-backup.service`, verify the resulting archive,
+and check the administration backup status before enabling it:
+`systemctl enable --now novastaff-backup.timer`.
+The schedule is 02:00 UTC daily with up to 15 minutes of random delay.
+Inspect `systemctl list-timers novastaff-backup.timer`. To disable future
+runs: `systemctl disable --now novastaff-backup.timer`.
+A recent status does not prove that the timer is enabled or that recovery works.
+Backups are not automatically deleted; monitor filesystem capacity.
