@@ -42,7 +42,7 @@ fn eligible(c:&Connection,doc:i64,user:&str)->rusqlite::Result<bool>{
  (d.contract_id IS NOT NULL AND EXISTS(SELECT 1 FROM company_portal_accounts p JOIN contracts k ON k.company_id=p.company_id WHERE p.username=u.username AND k.id=d.contract_id) AND NOT EXISTS(SELECT 1 FROM portal_accounts p WHERE p.username=u.username))))",params![doc,user],|r|r.get(0))
 }
 fn document(c:&Connection,id:i64)->rusqlite::Result<(Vec<u8>,String)>{
- c.query_row("SELECT content,sha256 FROM documents WHERE id=?1",params![id],|r|Ok((r.get(0)?,r.get(1)?)))
+ crate::documents::read(c,id,false).map_err(|_|rusqlite::Error::InvalidQuery)
 }
 fn seal(master:&[u8;32],id:i64,doc:i64,user:&str,name:&str,hash:&str,consent:&str,ts:i64)->Option<String>{
  let mut m=<Hmac<Sha256> as Mac>::new_from_slice(master).ok()?;
@@ -88,7 +88,7 @@ fn checked(c:&Connection,p:&Assigned)->Result<Vec<u8>,Err>{
 pub async fn download(State(db):State<Db>,Extension(actor):Extension<Principal>,Query(f):Query<Id>)->Result<Response,Err>{
  let c=db.lock().map_err(|_|bad())?;let p=assigned(&c,f.id,&actor.0,now())?;
  let bytes=checked(&c,&p)?;
- Ok(([(header::CONTENT_TYPE,HeaderValue::from_static("application/octet-stream")),(header::CONTENT_DISPOSITION,HeaderValue::from_static("attachment; filename=novastaff-signing-document.pdf"))],bytes).into_response())
+ Ok(([(header::CONTENT_TYPE,HeaderValue::from_static("application/octet-stream")),(header::CONTENT_DISPOSITION,HeaderValue::from_static("attachment; filename=novastaff-signing-document.pdf")),(header::CACHE_CONTROL,HeaderValue::from_static("no-store")),(header::X_CONTENT_TYPE_OPTIONS,HeaderValue::from_static("nosniff"))],bytes).into_response())
 }
 fn attempt(c:&Connection,user:&str,ts:i64)->rusqlite::Result<bool>{
  let window=ts/900;
@@ -156,3 +156,15 @@ pub fn render(c:&Connection,h:&mut String)->Result<(),Err>{
 #[cfg(test)]mod tests{use super::*;
  #[test]fn seal_binds_document_and_consent(){let key=[7;32];let a=seal(&key,1,2,"user","Name","hash",CONSENT,123).unwrap();assert_ne!(a,seal(&key,1,3,"user","Name","hash",CONSENT,123).unwrap());assert_ne!(a,seal(&key,1,2,"user","Name","hash","different",123).unwrap());}
 }
+
+#[cfg(test)]mod vault_tests{use super::*;#[test]fn encrypted_document_signing_binding(){
+ let mut c=Connection::open_in_memory().unwrap();crate::init(&c).unwrap();crate::documents::init(&c).unwrap();crate::mfa::init(&c).unwrap();crate::portal::init(&c).unwrap();crate::company_portal::init(&c).unwrap();init(&c).unwrap();
+ c.execute_batch("INSERT INTO candidates(id,name,skills) VALUES(1,'Fixture','');INSERT INTO staff_users(username,password_hash,role) VALUES('fixture','unused','Recruiter');INSERT INTO portal_accounts(username,candidate_id,kind) VALUES('fixture',1,'Candidate');INSERT INTO staff_mfa(username,secret) VALUES('fixture',zeroblob(20));").unwrap();
+ let bytes=b"%PDF-1.7\n%%EOF\n";let hash=digest(bytes);
+ c.execute("INSERT INTO documents(id,candidate_id,title,filename,sha256,content) VALUES(1,1,'Fixture','f.pdf',?1,?2)",params![hash,bytes.as_slice()]).unwrap();
+ crate::documents::migrate(&mut c,&[7;32]).unwrap();
+ assert!(issue(&mut c,1,"fixture",100).unwrap());
+ let p=assigned(&c,1,"fixture",101).unwrap();assert_eq!(checked(&c,&p).unwrap(),bytes);
+ assert!(assigned(&c,1,"other",101).is_err());
+ c.execute("UPDATE document_sealed SET ciphertext=zeroblob(length(ciphertext)) WHERE document_id=1",[]).unwrap();assert!(checked(&c,&p).is_err());
+}}

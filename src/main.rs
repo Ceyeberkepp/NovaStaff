@@ -406,7 +406,7 @@ async fn staffreset(State(db):State<Db>,Extension(actor):Extension<admin_setting
  system_health::init();
  let mut c=Connection::open("novastaff.db")?;init(&c)?;certification_register::init(&c)?;recruitment_history::init(&c)?;contract_renewals::init(&c)?;contract_templates::init(&c)?;documents::init(&c)?;mfa::init(&c)?;groups::init(&c)?;identity::init(&c)?;portal::init(&c)?;company_portal::init(&c)?;interviews::init(&c)?;notifications::init(&c)?;email::init(&c)?;integration_events::init(&c)?;webhook_subscriptions::init(&c)?;webhook_vault::init(&c)?;webhook_retries::init(&c)?;webhook_destinations::init(&c)?;webhook_reservations::init(&c)?;webhook_worker::init(&c)?;broker_api::init(&c)?;broker_imports::init(&c)?;job_requirements::init(&c)?;payment_reminders::init(&c)?;native_signatures::init(&c)?;native_payroll::init(&c)?;contractor_payables::init(&c)?;fica_preview::init(&c)?;market_compliance::init(&c)?;w2_payment_register::init(&c)?;general_ledger::init(&c)?;broker_billing::init(&c)?;admin_settings::init(&c)?;
  let master=mfa::load_master()?;webhook_vault::configure(&master)?;native_signatures::configure(&master)?;
- mfa::migrate(&mut c,&master)?;
+ mfa::migrate(&mut c,&master)?;documents::migrate(&mut c,&master)?;
  let db=Arc::new(Mutex::new(c));
  let auth=auth::Auth::load(db.clone(),master)?;webhook_worker::start(db.clone());
  email::start(db.clone());
